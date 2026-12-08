@@ -1,4 +1,97 @@
-/.vs
-/Debug
-/x64
-/.worktrees
+# ==========================================
+# Visual Studio / C++ 编译产物与用户缓存
+# ==========================================
+.vs/
+Debug/
+Release/
+x64/
+Win32/
+build/
+packages/
+DNFGameCapture/DNFGameCapture/
+*.obj
+*.iobj
+*.ipdb
+*.pdb
+*.pch
+*.res
+*.tlog
+*.aps
+*.suo
+*.user
+*.vcxproj.user
+*.lastbuildstate
+*.recipe
+*.ilk
+*.idb
+*.exp
+
+# ==========================================
+# 打包、安装包与二进制产物
+# ==========================================
+deployment-packages/
+pkg-staging-*/
+*.zip
+*.exe
+*.dll
+*.msi
+
+# ==========================================
+# Node.js / 云服务器构建与环境配置
+# ==========================================
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+
+# ==========================================
+# 运行时数据、授权卡密、数据库与日志（防隐私泄露）
+# ==========================================
+license.txt
+config.ini
+players_config.txt
+alias_db.ini
+alias_cloud_baseline.json
+player_identity_groups.json
+*.migrated.bak
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+match_debug.log
+netmon_log.txt
+比分.txt
+左侧人头.txt
+右侧人头.txt
+击杀.txt
+
+# ==========================================
+# 本地语音大资源 & 已废弃旧目录
+# ==========================================
+**/web前端/voice/
+云函数/
+秘钥后台管理/
+秘钥生成器/
+
+# ==========================================
+# AI 工具运行目录与 Git Worktree
+# ==========================================
+.worktrees/
+.agents/
+.learnings/
+.reasonix/
+.superpowers/
+.yfcode/
+
+# ==========================================
+# 根目录个人临时脚本（非项目源码）
+# ==========================================
+organize.cs
+OrganizePhotos.bat
+organize_photos.ps1
+netmon.ps1
