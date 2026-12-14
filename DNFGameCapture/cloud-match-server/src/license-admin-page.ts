@@ -29,6 +29,7 @@ export function buildLicenseAdminPage(csrfToken: string): string {
 <label id="dialog-preset-field" hidden>延长时长<select id="dialog-preset"></select></label>
 <label id="dialog-device-field" hidden>目标授权设备<select id="dialog-device"></select></label>
 <label id="dialog-policy-field" hidden>选手名称处理<select id="dialog-policy"><option value="remove_power_prefixes">剔除数字前缀选手</option><option value="merge_power_prefixes">归并为同一选手别名</option><option value="none">不处理</option></select></label>
+<label id="dialog-library-field" hidden>云端库推送权限<select id="dialog-library"><option value="none">仅同步（禁止推送）</option><option value="review">允许推送（需管理员审核）</option><option value="direct">管理员直写（免审核直接覆盖）</option></select></label>
 <label id="dialog-key-field" hidden>原始卡密<input id="dialog-key" maxlength="256" autocomplete="off" spellcheck="false"></label>
 <p id="dialog-preview" class="license-preview"></p><div id="audit-list" hidden></div>
 <div class="license-dialog-footer"><button id="dialog-cancel" type="button">取消</button><button id="dialog-retry" type="button" hidden>重试原操作</button><button id="dialog-submit" class="primary" type="submit">确认</button></div>
@@ -179,7 +180,8 @@ export const LICENSE_ADMIN_JS = String.raw`
     $('license-empty').hidden = !!visible.length;
     for (const item of visible) {
       const row = node('tr'); row.dataset.licenseId = item.id;
-      const identity = node('td'); identity.append(node('strong', '#' + item.id), node('span', item.label || '未备注', 'muted')); row.append(identity);
+      const libBadge = item.libraryAdmin ? ' · 【库管理员·直写】' : item.librarySubmitReview ? ' · 【允许推送·需审核】' : '';
+      const identity = node('td'); identity.append(node('strong', '#' + item.id), node('span', (item.label || '未备注') + libBadge, 'muted')); row.append(identity);
       const disabled = item.disabledAt !== null, expired = !unactivated(item) && item.expiresAt !== null && item.expiresAt <= Date.now() / 1000;
       row.append(node('td', disabled ? '已禁用' : unactivated(item) ? '未激活' : expired ? '已过期' : '可用',
         'license-status' + (disabled ? ' disabled' : expired ? ' expired' : unactivated(item) ? ' pending' : '')));
@@ -208,6 +210,7 @@ export const LICENSE_ADMIN_JS = String.raw`
       keyCell.append(keyActions); row.append(keyCell);
       const management = node('td'), actions = node('div', undefined, 'license-actions');
       actions.append(button('延长', () => openDialog('extend', item)), button('换绑', () => openDialog('rebind', item)),
+        button('库权限', () => openDialog('library', item)),
         button(disabled ? '启用' : '禁用', () => openDialog('disable', item), disabled ? '' : 'danger'),
         button('记录', () => openAudit(item)));
       management.append(actions); row.append(management); $('license-list').append(row);
@@ -305,12 +308,12 @@ export const LICENSE_ADMIN_JS = String.raw`
   function openDialog(action, item) {
     if (busy || pending) return;
     dialog = { action, item: { ...item }, stale: false };
-    const titles = { extend: '延长有效期', rebind: '更换绑定设备', key: '补录原始密钥', disable: item.disabledAt !== null ? '启用密钥' : '禁用密钥', audit: '操作记录', policy: '配置选手名称处理' };
+    const titles = { extend: '延长有效期', rebind: '更换绑定设备', key: '补录原始密钥', disable: item.disabledAt !== null ? '启用密钥' : '禁用密钥', audit: '操作记录', policy: '配置选手名称处理', library: '配置云端库推送权限' };
     $('dialog-title').textContent = titles[action]; $('dialog-subtitle').textContent = '#' + item.id + ' · ' + (item.label || '未备注');
     $('dialog-error').hidden = true; $('dialog-preview').hidden = false;
     $('dialog-cancel').textContent = action === 'audit' ? '关闭' : '取消';
-    $('dialog-submit').textContent = '确认' + (action === 'extend' ? '延长' : action === 'rebind' ? '换绑' : action === 'key' ? '补录' : action === 'policy' ? '保存' : item.disabledAt !== null ? '启用' : '禁用');
-    $('dialog-preset-field').hidden = action !== 'extend'; $('dialog-device-field').hidden = action !== 'rebind'; $('dialog-key-field').hidden = action !== 'key'; $('dialog-policy-field').hidden = action !== 'policy';
+    $('dialog-submit').textContent = '确认' + (action === 'extend' ? '延长' : action === 'rebind' ? '换绑' : action === 'key' ? '补录' : (action === 'policy' || action === 'library') ? '保存' : item.disabledAt !== null ? '启用' : '禁用');
+    $('dialog-preset-field').hidden = action !== 'extend'; $('dialog-device-field').hidden = action !== 'rebind'; $('dialog-key-field').hidden = action !== 'key'; $('dialog-policy-field').hidden = action !== 'policy'; $('dialog-library-field').hidden = action !== 'library';
     $('dialog-key').required = action === 'key'; $('dialog-key').value = '';
     $('audit-list').hidden = action !== 'audit'; $('audit-list').replaceChildren();
     presetOptions($('dialog-preset')); $('dialog-preset').selectedIndex = 0;
@@ -318,6 +321,7 @@ export const LICENSE_ADMIN_JS = String.raw`
     for (const device of devices) { const option = node('option', (device.broadcasterName ? '主播 ' + device.broadcasterName : '授权设备') + ' · ' + device.deviceId); option.value = device.deviceId; $('dialog-device').append(option); }
     if (devices.some(device => device.deviceId === item.boundDeviceId)) $('dialog-device').value = item.boundDeviceId;
     $('dialog-policy').value = item.playerNamePolicy || 'remove_power_prefixes';
+    $('dialog-library').value = item.libraryAdmin ? 'direct' : item.librarySubmitReview ? 'review' : 'none';
     preview(); controls(); $('license-dialog').showModal();
   }
   function preview() {
@@ -342,11 +346,17 @@ export const LICENSE_ADMIN_JS = String.raw`
       text += '\n有效期不变，不会重新计时。旧服务端授权会话将撤销，已签发的离线授权不会被远程清除。';
     } else if (action === 'key') text = '仅补录与当前记录匹配的原始卡密，不会更换卡密或改变有效期。';
     else if (action === 'policy') text = '策略只对本机选手库执行一次，执行前会创建恢复备份。归并时将“90老王”“91 老王”归并到“老王”，并合并游戏ID；投稿时只保留去掉数字前缀后的名称。';
+    else if (action === 'library') {
+      const mode = $('dialog-library').value;
+      if (mode === 'direct') text = '【管理员直写（免审核）】\n该设备可在客户端修改后点击「发布到云端库」，直接覆盖更新云端公共库；覆盖前服务端会自动保存旧版回滚快照。';
+      else if (mode === 'review') text = '【允许推送（需管理员审核）】\n该设备可在客户端点击「提交云端审核」，投稿将进入后台待审核队列，必须由你在管理后台审核通过后才会生效。';
+      else text = '【仅同步（禁止推送）】\n该设备只能自动镜像拉取最新云端公共库，无法向云端提交或覆盖任何内容。';
+    }
     else if (action === 'disable') text = item.disabledAt !== null ? '确认恢复此密钥使用资格？原有效期和绑定设备保持不变。' : '确认禁用此密钥？已签发的离线授权不会被远程清除。';
     else { text = '正在读取操作记录'; }
     $('dialog-preview').textContent = text;
   }
-  const auditActions = { create: '生成', batch_create: '批量生成', generate: '生成', enroll_legacy: '旧永久卡登记', activate: '激活', activation: '激活', extend: '延长', rebind: '换绑', disable: '禁用', enable: '启用', player_name_policy: '名称策略', key: '补录密钥', recover_key: '补录密钥', key_recovery: '补录密钥', key_backfill: '补录密钥', reveal: '查看密钥' };
+  const auditActions = { create: '生成', batch_create: '批量生成', generate: '生成', enroll_legacy: '旧永久卡登记', activate: '激活', activation: '激活', extend: '延长', rebind: '换绑', disable: '禁用', enable: '启用', player_name_policy: '名称策略', library_admin: '云端库权限', key: '补录密钥', recover_key: '补录密钥', key_recovery: '补录密钥', key_backfill: '补录密钥', reveal: '查看密钥' };
   const detailNames = { preset: '时长选项', count: '数量', batchCount: '批次数量', label: '备注', revision: '版本', deviceId: '授权设备', boundDeviceId: '绑定设备', beforeDeviceId: '原授权设备', previousDeviceId: '原授权设备', expiresAt: '到期时间', beforeExpiresAt: '原到期时间', previousExpiresAt: '原到期时间', activatedAt: '激活时间', durationSeconds: '有效时长', beforeDurationSeconds: '原有效时长', firstActivation: '首次激活', disabled: '禁用', activationMode: '计时方式', before: '变更前', after: '变更后' };
   function auditDetails(value, field = '') {
     if (value === null) return field === 'durationSeconds' || field === 'beforeDurationSeconds' ? '永久' : '无';
@@ -385,17 +395,19 @@ export const LICENSE_ADMIN_JS = String.raw`
   $('dialog-retry').addEventListener('click', () => run(sendPending));
   $('dialog-cancel').addEventListener('click', () => { if (!busy) closeDialog(); });
   $('license-dialog').addEventListener('cancel', event => { event.preventDefault(); if (!busy) closeDialog(); });
-  $('dialog-preset').addEventListener('change', preview); $('dialog-device').addEventListener('change', preview);
+  $('dialog-preset').addEventListener('change', preview); $('dialog-device').addEventListener('change', preview); $('dialog-library').addEventListener('change', preview);
   $('dialog-form').addEventListener('submit', event => {
     event.preventDefault(); if (!dialog || dialog.stale || busy || pending || !$('dialog-form').reportValidity()) return;
     const { action, item } = dialog; let body;
     if (action === 'extend') body = { preset: $('dialog-preset').value };
     else if (action === 'rebind') body = { deviceId: $('dialog-device').value || null };
     else if (action === 'policy') body = { policy: $('dialog-policy').value };
+    else if (action === 'library') body = { mode: $('dialog-library').value };
     else if (action === 'disable') body = { disabled: item.disabledAt === null };
     else if (action === 'key') body = { key: $('dialog-key').value.trim() };
     else return;
-    $('dialog-error').hidden = true; mutate('/' + item.id + '/' + (action === 'policy' ? 'player-name-policy' : action), { ...body, revision: item.revision });
+    const pathSegment = action === 'policy' ? 'player-name-policy' : action === 'library' ? 'library-admin' : action;
+    $('dialog-error').hidden = true; mutate('/' + item.id + '/' + pathSegment, { ...body, revision: item.revision });
   });
   $('copy-all-keys').addEventListener('click', () => run(() => copy(issued.map(item => item.key).join('\r\n'))));
   $('hide-issued-keys').addEventListener('click', () => { issuedHidden = !issuedHidden; renderIssued(); controls(); });

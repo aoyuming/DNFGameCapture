@@ -9,7 +9,7 @@ export function buildLibraryAdminPage(csrfToken: string): string {
 <div class="top-actions"><a href="/admin">管理首页</a><button id="btn-refresh">刷新</button></div></header>
 <section class="stats-grid" aria-label="公共库统计">
 <div class="stat-card"><span>待审核</span><b id="stat-pending">0</b></div>
-<div class="stat-card warn"><span>名称归属冲突</span><b id="stat-conflict">0</b></div>
+<div class="stat-card warn"><span>归属冲突</span><b id="stat-conflict">0</b></div>
 <div class="stat-card"><span>待审游戏ID</span><b id="stat-pending-alias">0</b></div>
 <div class="stat-card"><span>公共库 · 选手 / 游戏ID</span><b id="stat-public">0 / 0</b></div></section>
 <div id="message" role="status" aria-live="polite" hidden></div>
@@ -18,7 +18,7 @@ export function buildLibraryAdminPage(csrfToken: string): string {
 <div class="panel-head"><div><h2 id="pending-heading">待审核投稿</h2><span id="pending-meta">读取中...</span></div>
 <label class="checkbox-line"><input type="checkbox" id="check-all">全选</label></div>
 <div class="filters"><input id="pending-search" aria-label="搜索待审核投稿" placeholder="搜索名称 / ID / 主播">
-<select id="conflict-filter" aria-label="名称归属冲突筛选"><option value="all">全部</option><option value="clean">无名称冲突</option><option value="conflict">有名称冲突</option></select></div>
+<select id="conflict-filter" aria-label="待审核筛选"><option value="all">全部</option><option value="updates_only">仅补充ID</option><option value="has_new_player">含新选手</option><option value="clean">无冲突</option><option value="conflict">有冲突</option></select></div>
 <div class="pending-list-box list-box"><span>待审核列表</span><div id="pending-list" class="pending-list"></div></div></section>
 <section class="panel detail-panel" aria-labelledby="detail-heading">
 <div class="panel-head"><div><h2 id="detail-heading">投稿详情</h2><span id="detail-meta">未选择投稿</span></div><button id="btn-detail-reload" class="quiet" disabled>重新载入</button></div>
@@ -35,7 +35,10 @@ export function buildLibraryAdminPage(csrfToken: string): string {
 <div class="public-actions"><button id="btn-public-new" class="quiet">新建</button><button id="btn-public-add" class="primary">新增</button><button id="btn-public-save">保存修改</button><button id="btn-public-delete" class="danger">删除</button></div>
 <button id="btn-public-merge">合并公共选手...</button>
 <label><span>一键导入 · 旧版文本 / v2 JSON</span><textarea id="public-import-text" rows="4" aria-label="导入内容" placeholder="选手=(游戏ID一)(游戏ID二)"></textarea></label>
-<button id="btn-public-import" class="primary">检查并导入</button><div id="import-result" role="status"></div></div></section></main>
+<button id="btn-public-import" class="primary">检查并导入</button><div id="import-result" role="status"></div>
+<details id="public-dup-gameid-box" class="rejection-rules-box"><summary id="public-dup-gameid-summary">公共库重复游戏ID体检 · 0</summary><div id="public-dup-gameid-list" class="rejection-rules-list"></div></details>
+<details id="snapshots-box" class="rejection-rules-box"><summary id="snapshots-summary">历史版本回滚 · 0</summary><div id="snapshots-list" class="rejection-rules-list"></div></details>
+<details id="rejection-rules-box" class="rejection-rules-box"><summary id="rejection-rules-summary">已静默 / 客户端清理规则 · 0</summary><div id="rejection-rules-list" class="rejection-rules-list"></div></details></div></section></main>
 <footer class="batchbar"><div>已选 <b id="selected-count">0</b> 条 <span id="selected-info"></span></div>
 <div class="batch-actions"><button id="btn-resolve-by-name" class="primary">按名称一键合并</button><button id="btn-approve" class="primary">通过当前/选中</button><button id="btn-approve-added" class="primary">一键通过新增</button><button id="btn-reject" class="quiet">驳回当前/选中</button><button id="btn-clear-selected" class="quiet">取消选择</button></div></footer>
 <dialog id="merge-dialog" aria-labelledby="merge-heading"><h2 id="merge-heading">合并公共选手</h2>
@@ -51,6 +54,14 @@ export function buildLibraryAdminPage(csrfToken: string): string {
 <div id="conflict-batch-list" class="conflict-batch-list" role="list" aria-label="冲突处理组"></div>
 <p id="conflict-batch-error" class="review-note" role="status" hidden></p>
 <div class="review-actions conflict-batch-actions"><button id="btn-conflict-batch-cancel">取消</button><button id="btn-conflict-batch-confirm" class="danger">确认合并</button></div></dialog>
+<dialog id="reject-item-dialog" aria-labelledby="reject-item-heading">
+<h2 id="reject-item-heading">驳回单项新增</h2>
+<p id="reject-item-desc" class="reject-item-desc"></p>
+<label class="reject-item-field"><span>静默时长（期间不再提示该新增）</span>
+<select id="reject-item-cooldown"><option value="7">7 天</option><option value="30" selected>30 天（推荐）</option><option value="90">90 天</option><option value="permanent">永久静默</option></select></label>
+<label class="reject-item-check"><input type="checkbox" id="reject-item-client-delete"><span>同时通知客户端删除此错误数据（新版客户端同步后自动删除）</span></label>
+<p class="reject-item-hint">将同时从当前所有待审投稿中移除此新增项；若投稿已无其他新增内容将自动结单。</p>
+<div class="review-actions"><button id="btn-reject-item-cancel">取消</button><button id="btn-reject-item-confirm" class="danger">确认驳回</button></div></dialog>
 <script src="/admin/library/app.js"></script></body></html>`;
 }
 
@@ -58,6 +69,9 @@ export const LIBRARY_ADMIN_CSS = String.raw`
 .conflict-merge{display:block;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left;margin:8px 0}
 #merge-dialog{width:min(640px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:20px}#merge-dialog::backdrop{background:#000a}.merge-options{max-height:220px;overflow:auto;border-block:1px solid var(--line);margin:14px 0;padding:8px 0}.merge-options label{display:flex;align-items:start;gap:8px;padding:7px 0;overflow-wrap:anywhere}.merge-options input{width:16px;height:16px;flex-shrink:0}.merge-target-label{display:block;margin-bottom:16px}.merge-target-label select{margin-top:6px}.merge-preview{font-size:12px;line-height:1.7;overflow-wrap:anywhere}.merge-preview p{margin:8px 0}
 #conflict-batch-dialog{width:min(860px,calc(100vw - 24px));height:min(720px,calc(100dvh - 24px));max-width:none;max-height:none;overflow:hidden;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:18px}#conflict-batch-dialog[open]{display:grid;grid-template-rows:auto auto auto minmax(120px,1fr) auto auto;gap:12px}#conflict-batch-dialog::backdrop{background:#000a}#conflict-batch-summary{margin:0;color:var(--muted);font-size:12px;line-height:1.7;overflow-wrap:anywhere}.conflict-batch-tools{display:flex;gap:8px}.conflict-batch-tools button,.conflict-batch-actions button{min-height:44px}.conflict-batch-list{min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;border-block:1px solid var(--line)}.conflict-batch-row{display:grid;grid-template-columns:44px minmax(0,1fr) 240px;gap:10px;padding:12px 0;border-bottom:1px solid #ffffff14;min-width:0}.conflict-batch-row:last-child{border-bottom:0}.conflict-batch-check{display:flex;align-items:flex-start;justify-content:center;min-width:44px;min-height:44px;padding-top:12px}.conflict-batch-check input{width:20px;height:20px;margin:0;accent-color:var(--accent)}.conflict-batch-copy,.conflict-batch-target{min-width:0;overflow-wrap:anywhere}.conflict-batch-kind{display:block;color:var(--accent);font-size:13px;font-weight:700;line-height:1.5}.conflict-batch-row[data-kind="ambiguous"] .conflict-batch-kind{color:var(--warn)}.conflict-batch-line{margin:5px 0 0;color:var(--muted);font-size:12px;line-height:1.65;overflow-wrap:anywhere}.conflict-batch-line strong{color:var(--text)}.conflict-batch-target{align-self:start}.conflict-batch-target>span{display:block;color:var(--muted);font-size:12px;margin-bottom:6px}.conflict-batch-target select{min-height:44px}.conflict-batch-fixed{color:var(--text);font-size:12px;line-height:1.65}.conflict-batch-reason{color:var(--warn);font-size:12px;line-height:1.65}.conflict-batch-actions{justify-content:flex-end;margin-top:0}#conflict-batch-error{margin:0}
+#reject-item-dialog{width:min(520px,calc(100vw - 24px));background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:18px}#reject-item-dialog::backdrop{background:#000a}.reject-item-desc{margin:10px 0 14px;color:var(--accent);font-size:13px;line-height:1.6;overflow-wrap:anywhere}.reject-item-field{display:block;margin-bottom:12px}.reject-item-field span{display:block;color:var(--muted);font-size:12px;margin-bottom:6px}.reject-item-check{display:flex;align-items:flex-start;gap:8px;margin:10px 0;font-size:13px;line-height:1.5;cursor:pointer}.reject-item-check input{width:16px;height:16px;margin-top:3px;flex-shrink:0;accent-color:var(--danger)}.reject-item-hint{margin:8px 0 14px;color:var(--muted);font-size:12px;line-height:1.6}
+.delta-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.delta-chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.delta-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 6px 3px 8px;border:1px solid #4fd1c544;background:#4fd1c512;border-radius:999px;font-size:12px;color:var(--text);max-width:100%;overflow-wrap:anywhere}.delta-chip button,.delta-head button{min-height:24px;padding:2px 7px;font-size:11px;border-radius:999px}
+.rejection-rules-box{border-top:1px solid var(--line);padding-top:6px;font-size:12px}.rejection-rules-list{display:grid;gap:6px;max-height:220px;overflow:auto;padding-bottom:6px}.rejection-rule-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:#0d1118}.rejection-rule-meta{min-width:0;overflow-wrap:anywhere;line-height:1.5}.rejection-rule-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;margin-right:6px;background:#2d3748;color:var(--text)}.rejection-rule-tag.del{background:#452028;color:#ffe5e5}.rejection-rule-row button{min-height:28px;padding:4px 8px;font-size:11px;flex-shrink:0}
 :root{color-scheme:dark;--bg:#10141c;--panel:#171d27;--panel-2:#1f2733;--line:#2d3748;--text:#edf2f7;--muted:#91a0b5;--accent:#4fd1c5;--danger:#fc8181;--warn:#f6c66f}
 *{box-sizing:border-box;letter-spacing:0}body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font:14px "Microsoft YaHei","Segoe UI",sans-serif;padding-bottom:76px}button,input,select,textarea{font:inherit;min-width:0}button{border:1px solid var(--line);background:var(--panel-2);color:var(--text);border-radius:6px;padding:8px 10px;cursor:pointer;font-weight:700;min-height:36px}button:hover{border-color:var(--accent);color:var(--accent)}button.primary{background:#123d3b;border-color:var(--accent);color:#d9fffb}button.danger{background:#452028;border-color:var(--danger);color:#ffe5e5}button.quiet{background:transparent}button:disabled{opacity:.45;cursor:not-allowed}a{color:var(--accent);text-underline-offset:4px}input,select,textarea{width:100%;border:1px solid var(--line);background:#0d1118;color:var(--text);border-radius:6px;padding:8px 10px}textarea{resize:vertical;line-height:1.5;min-height:64px;white-space:pre-wrap;overflow-wrap:anywhere}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}input:focus,select:focus,textarea:focus{border-color:var(--accent)}[hidden]{display:none!important}
 .topbar{display:flex;justify-content:space-between;align-items:center;gap:18px;padding:18px 22px 12px;border-bottom:1px solid var(--line);background:#111720}h1,h2,h3{margin:0}h1{font-size:22px}h2{font-size:15px}h3{font-size:14px}.subline,.panel-head span{color:var(--muted);font-size:12px;margin-top:5px;display:block;overflow-wrap:anywhere}.top-actions{display:flex;gap:12px;align-items:center;flex-shrink:0}.stats-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:14px 22px}.stat-card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px}.stat-card span{color:var(--muted);font-size:12px}.stat-card b{display:block;margin-top:6px;font-size:24px;color:var(--accent);overflow-wrap:anywhere}.stat-card.warn b{color:var(--warn)}
@@ -79,12 +93,13 @@ export const LIBRARY_ADMIN_JS = String.raw`
   const CONFLICT_BATCH_GROUP_LIMIT = 100;
   const conflictBatchLimitMessage = '单次最多选择 100 组冲突。当前批次已满，请先提交后再处理其余候选。';
   const conflictBatchStaleMessage = '冲突数据已变化，已刷新预览并清空旧选择，请重新核对。';
-  let state = { revision: 0, entities: [], submissions: [], conflictResolutionGroups: [], conflictResolutionStats: {}, stats: {} };
+  let state = { revision: 0, entities: [], submissions: [], conflictResolutionGroups: [], conflictResolutionStats: {}, rejectionRules: [], publicGameIdDuplicates: [], snapshots: [], stats: {} };
   let loaded = false, busy = false, active = null, reviewDirty = false, reviewRevision = 0;
   let publicId = null, publicDirty = false, publicRevision = 0;
   const selected = new Map();
   const conflictBatchSelections = new Map();
   let mergeRevision = 0, conflictBatchRevision = 0;
+  let pendingRejectItem = null;
   const refreshInterval = 5000;
   let refreshTimer = null, refreshFlight = null, refreshRequested = false;
   let refreshGeneration = 0, latestRevision = 0, composing = false, authExpired = false;
@@ -141,7 +156,7 @@ export const LIBRARY_ADMIN_JS = String.raw`
   async function autoRefresh() {
     clearTimeout(refreshTimer); refreshTimer = null;
     if (document.hidden || authExpired) return;
-    if (busy || composing || $('merge-dialog').open || $('conflict-batch-dialog').open) { refreshRequested = true; return; }
+    if (busy || composing || $('merge-dialog').open || $('conflict-batch-dialog').open || $('reject-item-dialog').open) { refreshRequested = true; return; }
     if (refreshFlight) return;
     refreshRequested = false;
     try { await refresh(true); }
@@ -200,16 +215,24 @@ export const LIBRARY_ADMIN_JS = String.raw`
     return item.valid && !item.conflicts.length && (item.addedEntityCount === undefined || item.addedEntityCount + item.updatedEntityCount > 0);
   }
   function changeSummary(item) {
-    return item.addedEntityCount === undefined ? item.entities.length + ' 个实体' :
+    const base = item.addedEntityCount === undefined ? item.entities.length + ' 个实体' :
       '新增 ' + item.addedEntityCount + ' · 补充 ' + item.updatedEntityCount + ' · 无变化 ' + item.unchangedCount;
+    const delCount = Array.isArray(item.deleteRequests) ? item.deleteRequests.length : 0;
+    return delCount > 0 ? base + ' · 申请删除 ' + delCount + ' 个游戏ID' : base;
   }
   function additionsSummary(item) {
     return item.additions ? '名称 +' + item.additions.names + ' · 游戏ID +' + item.additions.gameIds : '';
   }
   function visiblePending() {
     const q = normalize($('pending-search').value), filter = $('conflict-filter').value;
-    return state.submissions.filter(item => (!q || normalize(item.deviceId).includes(q) || normalize(item.sourceBroadcasterName || '').includes(q) || item.entities.some(entity => matches(entity, q))) &&
-      (filter === 'conflict' ? !item.valid || item.conflicts.length : filter === 'clean' ? item.valid && !item.conflicts.length : true));
+    return state.submissions.filter(item => {
+      if (q && !(normalize(item.deviceId).includes(q) || normalize(item.sourceBroadcasterName || '').includes(q) || item.entities.some(entity => matches(entity, q)))) return false;
+      if (filter === 'conflict') return !item.valid || item.conflicts.length;
+      if (filter === 'clean') return item.valid && !item.conflicts.length;
+      if (filter === 'updates_only') return item.valid && !item.conflicts.length && item.addedEntityCount === 0 && item.updatedEntityCount > 0;
+      if (filter === 'has_new_player') return item.valid && item.addedEntityCount > 0;
+      return true;
+    });
   }
   function renderPending() {
     const list = $('pending-list'), scroll = list.scrollTop, visible = visiblePending(); list.replaceChildren();
@@ -225,6 +248,11 @@ export const LIBRARY_ADMIN_JS = String.raw`
       open.append(node('span', 'pending-sub', new Date(item.createdAt * 1000).toLocaleString() + ' · ' + item.entities.length + ' 个实体'));
       open.append(node('span', 'pending-sub', changeSummary(item)));
       if (item.additions) open.append(node('span', 'pending-sub', additionsSummary(item)));
+      if (item.deleteRequests?.length) {
+        const delBadge = node('span', 'pending-badge', '⚠ 含 ' + item.deleteRequests.length + ' 条游戏ID删除申请');
+        delBadge.style.color = '#ff7b72';
+        open.append(delBadge);
+      }
       if (!item.valid || item.conflicts.length) open.append(node('span', 'pending-badge', !item.valid ? '内容格式无效' : item.conflicts.length + ' 项归属冲突'));
       const guard = selected.get(item.id);
       if (guard && (guard.submissionRevision !== item.submissionRevision || guard.revision !== state.revision)) open.append(node('span', 'pending-badge', '已选版本过期，请重新选择'));
@@ -294,7 +322,7 @@ export const LIBRARY_ADMIN_JS = String.raw`
     if (refreshFlight) return refreshFlight;
     const generation = refreshGeneration, controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
-    const obsolete = () => silent && (generation !== refreshGeneration || busy || composing || document.hidden || $('merge-dialog').open || $('conflict-batch-dialog').open);
+    const obsolete = () => silent && (generation !== refreshGeneration || busy || composing || document.hidden || $('merge-dialog').open || $('conflict-batch-dialog').open || $('reject-item-dialog').open);
     refreshFlight = (async () => {
       const next = await api('/state', undefined, 'GET', controller.signal);
       if (obsolete() || next.revision < latestRevision) return;
@@ -325,7 +353,7 @@ export const LIBRARY_ADMIN_JS = String.raw`
       $('status-text').textContent = '公共库版本 ' + state.revision + '，更新于 ' + new Date().toLocaleString();
       $('stat-pending').textContent = state.stats.pending; $('stat-conflict').textContent = state.stats.conflicts;
       $('stat-pending-alias').textContent = state.stats.pendingGameIds; $('stat-public').textContent = state.stats.entities + ' / ' + state.stats.gameIds;
-      renderPending(); renderPublicList();
+      renderPending(); renderPublicList(); renderPublicDupGameIds(); renderSnapshots(); renderRejectionRules();
       if ($('conflict-batch-dialog').open) renderConflictBatch();
       controls(); restore();
     })().finally(() => { clearTimeout(timeout); refreshFlight = null; });
@@ -347,6 +375,22 @@ export const LIBRARY_ADMIN_JS = String.raw`
     summary.append(node('p', '', changeSummary(active)));
     if (active.additions) summary.append(node('p', '', additionsSummary(active)));
     container.append(summary);
+    if (active.deleteRequests?.length) {
+      const delBox = node('div', 'conflict-row');
+      delBox.style.borderLeftColor = '#ff7b72';
+      delBox.style.background = '#ff7b7218';
+      delBox.style.color = '#ffd6d3';
+      delBox.append(node('strong', '', '⚠ 申请删除以下游戏ID（共 ' + active.deleteRequests.length + ' 条）'));
+      const tip = node('div', '', '点击【通过】将从云端公共库移除这些游戏ID（自动保留回滚快照）；点击【驳回】则保留云端原数据。');
+      tip.style.fontSize = '11px'; tip.style.opacity = '0.85'; tip.style.margin = '4px 0 6px';
+      delBox.append(tip);
+      for (const req of active.deleteRequests) {
+        const line = node('div', '', '• 选手「' + req.playerName + '」 → 删除游戏ID：' + req.gameId);
+        line.style.margin = '3px 0';
+        delBox.append(line);
+      }
+      container.append(delBox);
+    }
     if (active.reconciliations?.length) {
       const details = node('details', 'reconciliation-list'); details.append(node('summary', '', '身份归并 · ' + active.reconciliations.length));
       const reasons = { entity_redirect: '已确认的公共实体合并', name_match: '按名称/别名自动匹配已有公共选手' };
@@ -363,9 +407,9 @@ export const LIBRARY_ADMIN_JS = String.raw`
       container.append(details);
     }
     const status = node('div', 'review-note'); status.id = 'review-edit-state'; container.append(status);
-    container.append(node('h3', 'section-title', '名称归属冲突 · ' + active.conflicts.length));
+    container.append(node('h3', 'section-title', '归属冲突（名称 / 游戏ID） · ' + active.conflicts.length));
     if (!active.valid) container.append(node('div', 'conflict-row', '投稿格式无效，可驳回；不可直接通过。'));
-    else if (!active.conflicts.length) container.append(node('div', 'detail-summary', '无名称归属冲突'));
+    else if (!active.conflicts.length) container.append(node('div', 'detail-summary', '无归属冲突'));
     for (const conflict of active.conflicts) {
       const row = node('div', 'conflict-row', conflictText(conflict));
       for (const id of conflict.entityIds) {
@@ -392,9 +436,39 @@ export const LIBRARY_ADMIN_JS = String.raw`
       fieldset.append(node('legend', '', '选手 ' + (index + 1)));
       if (change) {
         const delta = node('div', 'entity-delta');
-        delta.append(node('strong', '', { added: '新增选手', updated: '补充公共选手', unchanged: '无变化' }[change.status]));
+        const head = node('div', 'delta-head');
+        head.append(node('strong', '', { added: '新增选手', updated: '补充公共选手', unchanged: '无变化' }[change.status]));
+        const isPublicEntity = state.entities.some(item => item.entityId === entity.entityId);
+        const targetName = entity.names[0] || entity.entityId;
+        if (active.status === 'pending' && change.status === 'added' && !isPublicEntity) {
+          const rejectPlayerBtn = node('button', 'danger', '驳回此新选手');
+          rejectPlayerBtn.type = 'button';
+          rejectPlayerBtn.onclick = () => openRejectItem({ kind: 'player', entityId: null, targetName, value: '' });
+          head.append(rejectPlayerBtn);
+        }
+        delta.append(head);
         for (const [field, label] of fields) if (change.additions[field].length) {
-          delta.append(node('p', '', label + ' +' + change.additions[field].length + '：' + change.additions[field].join(' / ')));
+          delta.append(node('p', '', label + ' +' + change.additions[field].length + '：'));
+          const chips = node('div', 'delta-chips');
+          const rejectKind = field === 'gameIds' ? 'game_id' : 'alias';
+          for (const val of change.additions[field]) {
+            const chip = node('span', 'delta-chip');
+            chip.append(document.createTextNode(val));
+            if (active.status === 'pending' && (field === 'gameIds' || isPublicEntity)) {
+              const btn = node('button', 'danger', '驳回');
+              btn.type = 'button';
+              btn.title = '驳回此新增并静默，可选通知客户端删除';
+              btn.onclick = () => openRejectItem({
+                kind: rejectKind,
+                entityId: isPublicEntity ? entity.entityId : null,
+                targetName,
+                value: val,
+              });
+              chip.append(btn);
+            }
+            chips.append(chip);
+          }
+          delta.append(chips);
         }
         fieldset.append(delta);
       }
@@ -443,8 +517,19 @@ export const LIBRARY_ADMIN_JS = String.raw`
     return { ...(publicId ? { entityId: publicId } : {}), names: lines($('public-names').value), gameIds: lines($('public-game-ids').value) };
   }
   async function writePublic() {
-    if (publicId && !confirm('保存此选手的名称和ID？移除ID只解除此选手的关联，不影响其他选手。达到5个重叠游戏ID的选手将自动归并。')) return;
-    const result = await api(publicId ? '/entities/' + encodeURIComponent(publicId) : '/entities', { revision: publicRevision, entity: publicPayload() }, publicId ? 'PUT' : 'POST');
+    const payload = publicPayload();
+    const currentEntity = publicId ? state.entities.find(entity => entity.entityId === publicId) : null;
+    const currentOwnGameIds = new Set((currentEntity?.gameIds || []).map(normalize));
+    for (const gid of payload.gameIds) {
+      const norm = normalize(gid);
+      if (currentOwnGameIds.has(norm)) continue;
+      const owner = state.entities.find(entity => entity.entityId !== publicId && entity.gameIds.some(other => normalize(other) === norm));
+      if (owner) {
+        throw new Error('游戏ID「' + gid + '」已属于公共选手「' + owner.names.join(' / ') + '」，不同选手不能拥有相同的游戏ID。');
+      }
+    }
+    if (publicId && !confirm('保存此选手的名称和ID？不同选手不能拥有相同的游戏ID。')) return;
+    const result = await api(publicId ? '/entities/' + encodeURIComponent(publicId) : '/entities', { revision: publicRevision, entity: payload }, publicId ? 'PUT' : 'POST');
     publicId = result.entity.entityId; publicDirty = false; await refresh(); message('公共库已保存。');
   }
   function currentConflictGroups() {
@@ -684,7 +769,7 @@ export const LIBRARY_ADMIN_JS = String.raw`
     if (!refs.length) return;
     if (refs.length > 100) throw new Error('单次最多审核100条，请缩小选择范围。');
     if (reviewDirty && refs.some(ref => ref.id === active?.id) && action === 'approve') throw new Error('当前投稿有未保存的审核修改，请先保存。');
-    if (!confirm((action === 'approve' ? '审核通过' : '驳回') + '这 ' + refs.length + ' 条投稿？' + (action === 'approve' ? '名称冲突将按整位选手跳过并保留待审核，原始投稿留存。游戏ID允许共用；重叠游戏ID达到5个才自动归并。' : '此操作不可撤销。'))) return;
+    if (!confirm((action === 'approve' ? '审核通过' : '驳回') + '这 ' + refs.length + ' 条投稿？' + (action === 'approve' ? '名称或游戏ID归属冲突将按整位选手跳过并保留待审核，不同选手不能拥有相同的游戏ID。' : '此操作不可撤销。'))) return;
     // Any stale selection must reject the whole batch, including newer selections.
     const revision = allClean ? state.revision : selected.size ? Math.min(...[...selected.values()].map(guard => guard.revision)) : reviewRevision;
     const result = await api('/review', { revision, action, submissions: refs, ...(action === 'approve' ? { skipConflicts: true } : {}) });
@@ -816,6 +901,114 @@ export const LIBRARY_ADMIN_JS = String.raw`
   });
   document.addEventListener('compositionstart', () => { composing = true; ++refreshGeneration; clearTimeout(refreshTimer); refreshTimer = null; });
   document.addEventListener('compositionend', () => { composing = false; autoRefresh(); });
+  function renderPublicDupGameIds() {
+    const dups = Array.isArray(state.publicGameIdDuplicates) ? state.publicGameIdDuplicates : [];
+    $('public-dup-gameid-summary').textContent = '公共库重复游戏ID体检 · ' + dups.length;
+    const list = $('public-dup-gameid-list'); list.replaceChildren();
+    if (!dups.length) { list.append(node('p', 'empty', '公共库没有重复游戏ID，全部唯一。')); return; }
+    for (const dup of dups) {
+      const row = node('div', 'rejection-rule-row');
+      const meta = node('div', 'rejection-rule-meta');
+      const owners = dup.entityIds.map(id => {
+        const entity = state.entities.find(item => item.entityId === id);
+        return entity ? entity.names.join(' / ') : id;
+      });
+      const tag = node('span', 'rejection-rule-tag del', dup.entityIds.length + ' 人共用');
+      meta.append(tag, document.createTextNode(dup.value + ' → ' + owners.join(' ｜ ')));
+      const mergeBtn = node('button', 'quiet', '合并');
+      mergeBtn.type = 'button';
+      mergeBtn.title = '如果是同一人，直接合并；否则请在上方分别点选手删除错误的重复ID';
+      mergeBtn.onclick = () => run(() => openMerge(dup.entityIds, state.revision));
+      row.append(meta, mergeBtn);
+      list.append(row);
+    }
+  }
+  function renderSnapshots() {
+    const snaps = Array.isArray(state.snapshots) ? state.snapshots : [];
+    $('snapshots-summary').textContent = '历史版本回滚 · ' + snaps.length;
+    const list = $('snapshots-list'); list.replaceChildren();
+    if (!snaps.length) { list.append(node('p', 'empty', '暂无历史快照（每次修改或管理员发布前自动备份）。')); return; }
+    for (const snap of snaps) {
+      const row = node('div', 'rejection-rule-row');
+      const meta = node('div', 'rejection-rule-meta');
+      const tag = node('span', 'rejection-rule-tag', 'v' + snap.revision);
+      const timeText = new Date(snap.createdAt * 1000).toLocaleString();
+      meta.append(tag, document.createTextNode(snap.entityCount + ' 位选手 / ' + snap.gameIdCount + ' ID · ' + timeText + ' (' + snap.source + ')'));
+      const btn = node('button', 'quiet', '回滚');
+      btn.type = 'button';
+      btn.onclick = () => run(async () => {
+        if (!confirm('确认回滚公共库到快照 v' + snap.revision + '（' + snap.entityCount + ' 位选手 / ' + snap.gameIdCount + ' 游戏ID）？当前版本也会自动存为快照，可随时再切回。')) return;
+        const result = await api('/snapshots/' + snap.id + '/rollback', {}, 'POST');
+        await refresh();
+        message('已回滚到快照 v' + result.restoredFromRevision + '，当前新版本号 v' + result.revision + '。');
+      });
+      row.append(meta, btn);
+      list.append(row);
+    }
+  }
+  function renderRejectionRules() {
+    const rules = Array.isArray(state.rejectionRules) ? state.rejectionRules : [];
+    $('rejection-rules-summary').textContent = '已静默 / 客户端清理规则 · ' + rules.length;
+    const list = $('rejection-rules-list'); list.replaceChildren();
+    if (!rules.length) { list.append(node('p', 'empty', '当前没有生效中的静默或客户端删除规则。')); return; }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const kindNames = { game_id: '游戏ID', alias: '别名', player: '新选手' };
+    for (const rule of rules) {
+      const row = node('div', 'rejection-rule-row');
+      const meta = node('div', 'rejection-rule-meta');
+      const tag = node('span', 'rejection-rule-tag' + (rule.clientDelete ? ' del' : ''), rule.clientDelete ? '客户端同步删除' : '仅静默');
+      const expiry = rule.expiresAt ? '剩余 ' + Math.max(1, Math.ceil((rule.expiresAt - nowSec) / 86400)) + ' 天' : '永久';
+      const detail = rule.kind === 'player'
+        ? (kindNames[rule.kind] + '「' + rule.targetName + '」')
+        : (rule.targetName + ' · ' + (kindNames[rule.kind] || rule.kind) + '：' + rule.value);
+      meta.append(tag, document.createTextNode(detail + '（' + expiry + '）'));
+      const revoke = node('button', 'quiet', '撤销');
+      revoke.type = 'button';
+      revoke.onclick = () => run(async () => {
+        if (!confirm('撤销这条静默规则？撤销后若主播再次提交将重新进入待审列表。')) return;
+        await api('/rejections/' + rule.id, undefined, 'DELETE');
+        await refresh();
+        message('已撤销静默规则。');
+      });
+      row.append(meta, revoke);
+      list.append(row);
+    }
+  }
+  function openRejectItem(item) {
+    pendingRejectItem = item;
+    const desc = item.kind === 'player'
+      ? '驳回新增选手「' + item.targetName + '」'
+      : item.kind === 'alias'
+        ? '驳回选手「' + item.targetName + '」的新增别名：' + item.value
+        : '驳回选手「' + item.targetName + '」的新增游戏ID：' + item.value;
+    $('reject-item-desc').textContent = desc;
+    $('reject-item-cooldown').value = '30';
+    $('reject-item-client-delete').checked = false;
+    $('reject-item-dialog').showModal();
+  }
+  $('btn-reject-item-cancel').onclick = () => $('reject-item-dialog').close();
+  $('reject-item-dialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+  $('reject-item-dialog').addEventListener('close', autoRefresh);
+  $('btn-reject-item-confirm').onclick = () => run(async () => {
+    if (!pendingRejectItem) return;
+    const cooldownRaw = $('reject-item-cooldown').value;
+    const cooldownDays = cooldownRaw === 'permanent' ? null : Number(cooldownRaw);
+    const clientDelete = $('reject-item-client-delete').checked;
+    const result = await api('/rejections', {
+      kind: pendingRejectItem.kind,
+      ...(pendingRejectItem.entityId ? { entityId: pendingRejectItem.entityId } : {}),
+      targetName: pendingRejectItem.targetName,
+      ...(pendingRejectItem.value ? { value: pendingRejectItem.value } : {}),
+      cooldownDays,
+      clientDelete,
+    }, 'POST');
+    $('reject-item-dialog').close();
+    pendingRejectItem = null;
+    await refresh();
+    message('已驳回并' + (cooldownDays === null ? '永久静默' : '静默 ' + cooldownDays + ' 天') +
+      (clientDelete ? '（已加入客户端自动删除清单）' : '') +
+      (result.autoClosedSubmissionCount ? '，自动结单 ' + result.autoClosedSubmissionCount + ' 条已空投稿。' : '。'));
+  });
   $('merge-dialog').addEventListener('close', autoRefresh);
   $('conflict-batch-dialog').addEventListener('close', autoRefresh);
   run(refresh);

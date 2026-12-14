@@ -7,6 +7,13 @@ import { canonicalEntityRedirects, listPlayerLibrary, MAX_AUTOMATIC_EVIDENCE_BYT
 import { createSubmissionReconciler } from './library-submission-reconcile.js';
 import { automaticIdentityGroups, type AutomaticIdentityEvidence } from './library-identity-policy.js';
 import { buildConflictResolutionGroups } from './library-conflict-resolution.js';
+import {
+  createRejectionRule,
+  listActiveRejectionRules,
+  revokeRejectionRule,
+  type CreateRejectionRuleInput,
+  type RejectionRule,
+} from './library-rejection-rules.js';
 
 export const LIBRARY_ADMIN_MAX_BYTES = 256 * 1024;
 export const revisionSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -21,6 +28,8 @@ export const adminEntitySchema = z.object({
 const payloadSchema = z.object({ entities: z.array(adminEntitySchema).min(1).max(10_000) }).strict();
 const fields = ['names', 'gameIds'] as const;
 export interface OwnershipConflict { kind: typeof fields[number]; value: string; entityIds: string[] }
+export interface GameIdDeleteRequestInput { entityId?: string; playerName: string; gameId: string }
+export interface GameIdDeleteRequest { entityId: string; playerName: string; gameId: string }
 export class LibraryAdminError extends Error {
   constructor(public status: number, public code: string, public conflicts: OwnershipConflict[] = []) { super(code); }
 }
@@ -99,6 +108,33 @@ export function ownershipConflicts(entities: readonly PlayerEntity[]): Ownership
   }
   return result;
 }
+export function gameIdOwnershipConflicts(entities: readonly PlayerEntity[]): OwnershipConflict[] {
+  const result: OwnershipConflict[] = [];
+  const owners = new Map<string, { value: string; ids: Set<string> }>();
+  for (const entity of entities) for (const value of entity.gameIds) {
+    const entry = owners.get(key(value)) ?? { value, ids: new Set<string>() };
+    entry.ids.add(entity.entityId); owners.set(key(value), entry);
+  }
+  for (const entry of owners.values()) if (entry.ids.size > 1) result.push({ kind: 'gameIds', value: entry.value, entityIds: [...entry.ids] });
+  return result;
+}
+export function newGameIdConflicts(previous: readonly PlayerEntity[], next: readonly PlayerEntity[]): OwnershipConflict[] {
+  const previousOwners = new Map<string, Set<string>>();
+  for (const entity of previous) {
+    for (const value of entity.gameIds) {
+      const norm = key(value);
+      const set = previousOwners.get(norm) ?? new Set<string>();
+      set.add(entity.entityId);
+      previousOwners.set(norm, set);
+    }
+  }
+  return gameIdOwnershipConflicts(next).filter(conflict => {
+    const prior = previousOwners.get(key(conflict.value));
+    if (!prior || prior.size < 2) return true;
+    // Allow unrelated edits while legacy public duplicates remain; block any new entity claiming the duplicate ID.
+    return conflict.entityIds.some(entityId => !prior.has(entityId));
+  });
+}
 export function requireLibraryRevision(db: Database.Database, revision: number) {
   const library = listPlayerLibrary(db);
   if (library.revision !== revision) throw new LibraryAdminError(409, 'stale_revision');
@@ -134,7 +170,9 @@ function normalizePublicEntities(previous: PlayerEntity[], incoming: PlayerEntit
   const entities = incoming.filter(entity => !targets.has(entity.entityId) || targets.get(entity.entityId) === entity.entityId)
     .map(entity => byId.get(entity.entityId)!);
   // Report original members so partial review blocks every source represented by a conflicting union.
-  const conflicts = ownershipConflicts(entities).map(conflict => ({ ...conflict,
+  const nameConflicts = ownershipConflicts(entities);
+  const gameIdConflicts = newGameIdConflicts(previous, entities);
+  const conflicts = [...nameConflicts, ...gameIdConflicts].map(conflict => ({ ...conflict,
     entityIds: conflict.entityIds.flatMap(id => members.get(id) ?? [id]) }));
   return { entities, conflicts, groups, targets, evidence: nextEvidence };
 }
@@ -142,8 +180,56 @@ export function projectedLibrary(existing: PlayerEntity[], incoming: PlayerEntit
   const { entities, conflicts, groups } = normalizePublicEntities(existing, additiveEntities(existing, incoming), evidence);
   return { entities, conflicts, automaticGroups: groups };
 }
+function saveLibrarySnapshot(
+  db: Database.Database,
+  revision: number,
+  entities: readonly PlayerEntity[],
+  redirects: readonly EntityRedirect[],
+  now: number,
+  source: string,
+) {
+  db.prepare(`INSERT INTO player_library_snapshots (revision, created_at, source, entities_json, redirects_json)
+    VALUES (?, ?, ?, ?, ?)`).run(revision, now, source, JSON.stringify(entities), JSON.stringify(redirects));
+  // Keep latest 50 snapshots so rollback is always fast and storage stays tiny.
+  db.prepare(`DELETE FROM player_library_snapshots
+    WHERE id NOT IN (SELECT id FROM player_library_snapshots ORDER BY id DESC LIMIT 50)`).run();
+}
+
+export interface LibrarySnapshotSummary {
+  id: number;
+  revision: number;
+  createdAt: number;
+  source: string;
+  entityCount: number;
+  gameIdCount: number;
+}
+
+export function listLibrarySnapshots(db: Database.Database): LibrarySnapshotSummary[] {
+  const rows = db.prepare(`SELECT id, revision, created_at, source, entities_json
+    FROM player_library_snapshots ORDER BY id DESC LIMIT 50`).all() as Array<{
+    id: number;
+    revision: number;
+    created_at: number;
+    source: string;
+    entities_json: string;
+  }>;
+  return rows.map(row => {
+    let entityCount = 0;
+    let gameIdCount = 0;
+    try {
+      const parsed = JSON.parse(row.entities_json) as PlayerEntity[];
+      if (Array.isArray(parsed)) {
+        entityCount = parsed.length;
+        gameIdCount = parsed.reduce((sum, item) => sum + (Array.isArray(item.gameIds) ? item.gameIds.length : 0), 0);
+      }
+    } catch { /* ignore malformed */ }
+    return { id: row.id, revision: row.revision, createdAt: row.created_at, source: row.source, entityCount, gameIdCount };
+  });
+}
+
 function publishEntities(db: Database.Database, entities: PlayerEntity[], previous: PlayerEntity[], now: number,
-  entityRedirects = readEntityRedirects(db, previous), manualTargetIds?: ReadonlySet<string>): number {
+  entityRedirects = readEntityRedirects(db, previous), manualTargetIds?: ReadonlySet<string>, snapshotSource = 'admin'): number {
+  const prevRevision = (db.prepare('SELECT revision FROM player_library_meta WHERE id=1').get() as { revision: number }).revision;
   entities = entities.length ? parseAdminEntities({ entities }) : [];
   const beforeRedirects = readEntityRedirects(db, previous);
   const beforeEvidence = readAutomaticIdentityEvidence(db);
@@ -174,6 +260,14 @@ function publishEntities(db: Database.Database, entities: PlayerEntity[], previo
   let changed = JSON.stringify(beforeRedirects) !== JSON.stringify(entityRedirects);
   const same = (a: PlayerEntity, b: PlayerEntity) => fields.every(field =>
     JSON.stringify([...a[field]].sort()) === JSON.stringify([...b[field]].sort()));
+  // Drop redirects that are no longer valid in the target projection (e.g. rollback or admin deletion).
+  const nextRedirectMap = new Map(entityRedirects.map(redirect => [redirect.fromEntityId, redirect.toEntityId]));
+  for (const prevRedirect of beforeRedirects) {
+    if (!nextRedirectMap.has(prevRedirect.fromEntityId)) {
+      db.prepare('DELETE FROM player_entity_redirects WHERE from_entity_id=?').run(prevRedirect.fromEntityId);
+      changed = true;
+    }
+  }
   // Existing redirect targets must move before their old entity is cascade-deleted.
   for (const redirect of entityRedirects) {
     db.prepare('UPDATE player_entity_redirects SET to_entity_id=? WHERE from_entity_id=? AND to_entity_id<>?')
@@ -216,7 +310,10 @@ function publishEntities(db: Database.Database, entities: PlayerEntity[], previo
       ON CONFLICT(entity_id) DO UPDATE SET evidence_json=excluded.evidence_json`).run(row.id, row.json);
     changed = true;
   }
-  if (changed) db.prepare('UPDATE player_library_meta SET revision=revision+1 WHERE id=1').run();
+  if (changed) {
+    saveLibrarySnapshot(db, prevRevision, previous, beforeRedirects, now, snapshotSource);
+    db.prepare('UPDATE player_library_meta SET revision=revision+1 WHERE id=1').run();
+  }
   const revision = (db.prepare('SELECT revision FROM player_library_meta WHERE id=1').get() as { revision: number }).revision;
   for (const ids of groups) {
     db.prepare(`INSERT INTO player_library_merge_audit(target_entity_id,revision,created_at,before_json,before_redirects_json,after_json,redirects_json,merge_kind,before_evidence_json,after_evidence_json)
@@ -279,14 +376,90 @@ export function mergePublicLibrary(db: Database.Database, revision: number, now:
     return { revision: nextRevision, entity: publishedEntity, entityRedirects: published.entityRedirects };
   }).immediate();
 }
+export function normalizeDeleteRequests(
+  publicEntities: readonly PlayerEntity[],
+  entityRedirects: readonly EntityRedirect[],
+  rawRequests: readonly GameIdDeleteRequestInput[],
+): GameIdDeleteRequest[] {
+  if (!Array.isArray(rawRequests) || !rawRequests.length) return [];
+  const byId = new Map(publicEntities.map(entity => [entity.entityId, entity]));
+  const redirects = new Map(entityRedirects.map(item => [item.fromEntityId, item.toEntityId]));
+  const ownersByName = new Map<string, PlayerEntity[]>();
+  for (const entity of publicEntities) {
+    for (const name of entity.names) {
+      const norm = key(name);
+      const list = ownersByName.get(norm) ?? [];
+      list.push(entity);
+      ownersByName.set(norm, list);
+    }
+  }
+  const seen = new Set<string>();
+  const result: GameIdDeleteRequest[] = [];
+  for (const raw of rawRequests) {
+    const rawName = String(raw?.playerName ?? '').trim();
+    const rawGameId = String(raw?.gameId ?? '').trim();
+    if (!rawGameId) continue;
+    let entity: PlayerEntity | undefined;
+    if (raw?.entityId) {
+      const resolvedId = redirects.get(raw.entityId) ?? raw.entityId;
+      entity = byId.get(resolvedId);
+    }
+    if (!entity && rawName) {
+      const matches = ownersByName.get(key(rawName)) ?? [];
+      if (matches.length === 1) entity = matches[0];
+    }
+    if (!entity) continue;
+    const matchedGameId = entity.gameIds.find(gid => key(gid) === key(rawGameId));
+    if (!matchedGameId) continue;
+    const dedupeKey = `${entity.entityId}\0${key(matchedGameId)}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    result.push({
+      entityId: entity.entityId,
+      playerName: entity.names[0] ?? rawName,
+      gameId: matchedGameId,
+    });
+  }
+  return result;
+}
+
+function parseRawDeleteRequests(rawJson: string | null | undefined): GameIdDeleteRequestInput[] {
+  if (!rawJson) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(item => item && typeof item === 'object')
+      .map(item => ({
+        entityId: typeof (item as { entityId?: unknown }).entityId === 'string' ? (item as { entityId: string }).entityId : undefined,
+        playerName: String((item as { playerName?: unknown }).playerName ?? '').trim(),
+        gameId: String((item as { gameId?: unknown }).gameId ?? '').trim(),
+      }))
+      .filter(item => item.gameId.length > 0);
+  } catch {
+    return [];
+  }
+}
+
 export function readAdminSubmission(db: Database.Database, id: number, publicEntities = listPlayerLibrary(db).entities,
-  reconcile = createSubmissionReconciler(publicEntities, readEntityRedirects(db, publicEntities)),
+  reconcile = createSubmissionReconciler(publicEntities, readEntityRedirects(db, publicEntities),
+    listActiveRejectionRules(db, Math.floor(Date.now() / 1000))),
   evidence: AutomaticIdentityEvidence = readAutomaticIdentityEvidence(db)) {
   const row = db.prepare('SELECT * FROM player_library_submissions WHERE id = ?').get(id) as
-    { id: number; device_id: string; payload_json: string; status: string; created_at: number; review_reason: string | null } | undefined;
+    { id: number; device_id: string; payload_json: string; delete_requests_json?: string; status: string; created_at: number; review_reason: string | null; review_note?: string } | undefined;
   if (!row) throw new LibraryAdminError(404, 'submission_not_found');
   let entities: PlayerEntity[] = []; let valid = true;
-  try { entities = parseAdminEntities(boundedJson(row.payload_json), index => `submission-${id}-${index}`); } catch { valid = false; }
+  try {
+    const parsedPayload = boundedJson(row.payload_json) as { entities?: unknown };
+    if (Array.isArray(parsedPayload?.entities) && parsedPayload.entities.length === 0) {
+      entities = [];
+    } else {
+      entities = parseAdminEntities(parsedPayload, index => `submission-${id}-${index}`);
+    }
+  } catch { valid = false; }
+  const redirects = readEntityRedirects(db, publicEntities);
+  const rawDeleteRequests = parseRawDeleteRequests(row.delete_requests_json);
+  const deleteRequests = normalizeDeleteRequests(publicEntities, redirects, rawDeleteRequests);
   const analysis = reconcile(entities);
   const { conflicts, automaticGroups } = projectedLibrary(publicEntities, analysis.entities, evidence);
   let source: { broadcaster_name: string; broadcaster_device_id: string } | undefined;
@@ -300,12 +473,82 @@ export function readAdminSubmission(db: Database.Database, id: number, publicEnt
   return { id, deviceId: row.device_id,
     sourceBroadcasterName: source?.broadcaster_name ?? null,
     sourceBroadcasterDeviceId: source?.broadcaster_device_id ?? null,
-    createdAt: row.created_at, status: row.status, valid, ...analysis, conflicts, automaticGroups,
+    createdAt: row.created_at, status: row.status, valid, ...analysis, deleteRequests, conflicts, automaticGroups,
     reviewReason: row.review_reason,
-    submissionRevision: createHash('sha256').update(JSON.stringify([row.payload_json, row.status])).digest('hex') };
+    reviewNote: row.review_note ?? '',
+    submissionRevision: createHash('sha256').update(JSON.stringify([row.payload_json, row.delete_requests_json ?? '[]', row.status])).digest('hex') };
 }
-export function listAdminSubmissions(db: Database.Database, publicEntities: PlayerEntity[]) {
-  const reconcile = createSubmissionReconciler(publicEntities, readEntityRedirects(db, publicEntities));
+
+export interface DeviceSubmissionRecord {
+  id: number;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+  reviewedAt: number | null;
+  reviewReason: string | null;
+  reviewNote: string;
+  addedEntityCount: number;
+  addedGameIdCount: number;
+  deleteRequestCount: number;
+  addedPreview: Array<{ playerName: string; gameIds: string[] }>;
+  deleteRequests: Array<{ playerName: string; gameId: string }>;
+  summary: string;
+}
+
+export function listDeviceSubmissions(db: Database.Database, deviceId: string, limit = 25): DeviceSubmissionRecord[] {
+  const rows = db.prepare(`SELECT id, payload_json, delete_requests_json, status, created_at, reviewed_at, review_reason, review_note
+    FROM player_library_submissions
+    WHERE device_id = ? AND client_visible = 1
+    ORDER BY id DESC LIMIT ?`).all(deviceId, Math.max(1, Math.min(50, limit))) as Array<{
+    id: number;
+    payload_json: string;
+    delete_requests_json?: string;
+    status: 'pending' | 'approved' | 'rejected';
+    created_at: number;
+    reviewed_at: number | null;
+    review_reason: string | null;
+    review_note?: string;
+  }>;
+  return rows.map(row => {
+    let entities: Array<{ names?: string[]; gameIds?: string[] }> = [];
+    try {
+      const parsed = JSON.parse(row.payload_json) as { entities?: Array<{ names?: string[]; gameIds?: string[] }> };
+      if (Array.isArray(parsed?.entities)) entities = parsed.entities;
+    } catch { /* ignore */ }
+    const rawDeletes = parseRawDeleteRequests(row.delete_requests_json);
+    let addedGameIdCount = 0;
+    const addedPreview: Array<{ playerName: string; gameIds: string[] }> = [];
+    for (const ent of entities) {
+      const names = Array.isArray(ent.names) ? ent.names.filter(Boolean) : [];
+      const gameIds = Array.isArray(ent.gameIds) ? ent.gameIds.filter(Boolean) : [];
+      addedGameIdCount += gameIds.length;
+      if (addedPreview.length < 10 && names.length) {
+        addedPreview.push({ playerName: names.join(' / '), gameIds: gameIds.slice(0, 6) });
+      }
+    }
+    const parts: string[] = [];
+    if (entities.length || addedGameIdCount) parts.push(`提交 ${entities.length} 位选手 / ${addedGameIdCount} 个游戏ID`);
+    if (rawDeletes.length) parts.push(`申请删除 ${rawDeletes.length} 个游戏ID`);
+    const summary = parts.length ? parts.join(' · ') : '空投稿';
+    return {
+      id: row.id,
+      status: row.status,
+      createdAt: row.created_at,
+      reviewedAt: row.reviewed_at,
+      reviewReason: row.review_reason,
+      reviewNote: row.review_note ?? '',
+      addedEntityCount: entities.length,
+      addedGameIdCount,
+      deleteRequestCount: rawDeletes.length,
+      addedPreview,
+      deleteRequests: rawDeletes.map(item => ({ playerName: item.playerName || item.entityId || '未知选手', gameId: item.gameId })),
+      summary,
+    };
+  });
+}
+export function listAdminSubmissions(db: Database.Database, publicEntities: PlayerEntity[],
+  nowSec = Math.floor(Date.now() / 1000)) {
+  const activeRejections = listActiveRejectionRules(db, nowSec);
+  const reconcile = createSubmissionReconciler(publicEntities, readEntityRedirects(db, publicEntities), activeRejections);
   const evidence = readAutomaticIdentityEvidence(db);
   return (db.prepare("SELECT id FROM player_library_submissions WHERE status='pending' ORDER BY created_at,id").all() as { id: number }[])
     .map(row => readAdminSubmission(db, row.id, publicEntities, reconcile, evidence));
@@ -330,9 +573,149 @@ export function buildAdminConflictResolutionState(db: Database.Database,
   };
 }
 
-export function readAdminConflictResolutionState(db: Database.Database) {
+export function readAdminConflictResolutionState(db: Database.Database, nowSec = Math.floor(Date.now() / 1000)) {
   const current = listPlayerLibrary(db);
-  return buildAdminConflictResolutionState(db, current);
+  return buildAdminConflictResolutionState(db, current, listAdminSubmissions(db, current.entities, nowSec));
+}
+
+export function rejectAdminAddition(db: Database.Database, now: number, input: CreateRejectionRuleInput) {
+  return db.transaction(() => {
+    const { rule, revision } = createRejectionRule(db, input, now);
+    const current = listPlayerLibrary(db);
+    const activeRules = listActiveRejectionRules(db, now);
+    const pending = listAdminSubmissions(db, current.entities, now);
+    let autoClosedSubmissionCount = 0;
+    for (const submission of pending) {
+      if (!submission.valid) continue;
+      if (submission.addedEntityCount === 0 && submission.updatedEntityCount === 0 && submission.conflicts.length === 0) {
+        const row = db.prepare('SELECT payload_json FROM player_library_submissions WHERE id=?').get(submission.id) as
+          { payload_json: string } | undefined;
+        if (row) {
+          db.prepare('INSERT OR IGNORE INTO player_library_submission_originals(submission_id,payload_json) VALUES(?,?)')
+            .run(submission.id, row.payload_json);
+        }
+        db.prepare(`UPDATE player_library_submissions
+          SET status='rejected', reviewed_at=?, review_reason='admin_item_rejected'
+          WHERE id=? AND status='pending'`).run(now, submission.id);
+        autoClosedSubmissionCount++;
+      }
+    }
+    return { revision, rule, autoClosedSubmissionCount, activeRules };
+  }).immediate();
+}
+
+export function revokeAdminRejection(db: Database.Database, id: number, now: number) {
+  return db.transaction(() => {
+    const result = revokeRejectionRule(db, id, now);
+    if (!result.revoked) throw new LibraryAdminError(404, 'rejection_not_found');
+    return { revision: result.revision, revoked: true, activeRules: listActiveRejectionRules(db, now) };
+  }).immediate();
+}
+
+export function adminPublishPlayerLibrary(
+  db: Database.Database,
+  rawEntities: Array<{ entityId?: string; names: string[]; gameIds: string[] }>,
+  now: number,
+  source = 'client_admin',
+) {
+  return db.transaction(() => {
+    const current = listPlayerLibrary(db);
+    // Re-bind anonymous entities by unique existing public name/alias so stable public cloudIds are preserved!
+    const publicOwnersByName = new Map<string, Set<string>>();
+    for (const entity of current.entities) {
+      for (const name of entity.names) {
+        const norm = key(name);
+        const set = publicOwnersByName.get(norm) ?? new Set<string>();
+        set.add(entity.entityId);
+        publicOwnersByName.set(norm, set);
+      }
+    }
+    const existingRedirects = new Map(current.entityRedirects.map(item => [item.fromEntityId, item.toEntityId]));
+
+    const normalizedRows = rawEntities
+      .map(item => ({
+        rawEntityId: item.entityId ? (existingRedirects.get(item.entityId) ?? item.entityId) : undefined,
+        names: canonicalizeIdentifiers(item.names),
+        gameIds: canonicalizeIdentifiers(item.gameIds),
+      }))
+      .filter(row => row.names.length > 0);
+
+    // Pass 1: reserve every explicit entityId first so anonymous rows cannot steal an explicit cloudId.
+    const assigned = new Set<string>();
+    for (const row of normalizedRows) {
+      if (row.rawEntityId) assigned.add(row.rawEntityId);
+    }
+
+    const mergedById = new Map<string, PlayerEntity>();
+    const addOrMerge = (entityId: string, names: string[], gameIds: string[]) => {
+      const existing = mergedById.get(entityId);
+      if (!existing) {
+        mergedById.set(entityId, { entityId, names: [...names], gameIds: [...gameIds] });
+      } else {
+        existing.names = canonicalizeIdentifiers([...existing.names, ...names]);
+        existing.gameIds = canonicalizeIdentifiers([...existing.gameIds, ...gameIds]);
+      }
+    };
+
+    for (const row of normalizedRows) {
+      let entityId = row.rawEntityId;
+      if (!entityId) {
+        const matched = new Set<string>();
+        for (const name of row.names) {
+          for (const owner of publicOwnersByName.get(key(name)) ?? []) matched.add(owner);
+        }
+        if (matched.size === 1) {
+          const candidate = [...matched][0];
+          if (!assigned.has(candidate)) {
+            entityId = candidate;
+            assigned.add(entityId);
+          }
+        }
+      }
+      if (!entityId) {
+        const anchor = [...row.names].map(key).sort()[0] ?? '';
+        let suffix = 0;
+        let candidate = `player-${createHash('sha256').update(JSON.stringify(['admin-publish-v1', anchor])).digest('hex').slice(0, 24)}`;
+        while (assigned.has(candidate)) {
+          suffix += 1;
+          candidate = `player-${createHash('sha256').update(JSON.stringify(['admin-publish-v1', anchor, suffix])).digest('hex').slice(0, 24)}`;
+        }
+        entityId = candidate;
+        assigned.add(entityId);
+      }
+      addOrMerge(entityId, row.names, row.gameIds);
+    }
+
+    const prepared = [...mergedById.values()];
+    const liveIds = new Set(prepared.map(entity => entity.entityId));
+    const keptRedirects = current.entityRedirects.filter(
+      redirect => liveIds.has(redirect.toEntityId) && !liveIds.has(redirect.fromEntityId),
+    );
+    const nextRevision = publishEntities(db, prepared, current.entities, now, keptRedirects, new Set(), source);
+    const published = listPlayerLibrary(db);
+    return {
+      revision: nextRevision,
+      entityCount: published.entities.length,
+      gameIdCount: published.entities.reduce((sum, entity) => sum + entity.gameIds.length, 0),
+    };
+  }).immediate();
+}
+
+export function rollbackLibrarySnapshot(db: Database.Database, snapshotId: number, now: number) {
+  return db.transaction(() => {
+    const row = db.prepare('SELECT id, revision, entities_json, redirects_json FROM player_library_snapshots WHERE id = ?')
+      .get(snapshotId) as { id: number; revision: number; entities_json: string; redirects_json: string } | undefined;
+    if (!row) throw new LibraryAdminError(404, 'snapshot_not_found');
+    const current = listPlayerLibrary(db);
+    const entities = parseAdminEntities({ entities: JSON.parse(row.entities_json) });
+    const liveIds = new Set(entities.map(entity => entity.entityId));
+    const rawRedirects = JSON.parse(row.redirects_json) as EntityRedirect[];
+    const validRedirects = Array.isArray(rawRedirects)
+      ? rawRedirects.filter(item => liveIds.has(item.toEntityId) && !liveIds.has(item.fromEntityId))
+      : [];
+    const nextRevision = publishEntities(db, entities, current.entities, now, validRedirects, new Set(), `rollback:v${row.revision}`);
+    return { revision: nextRevision, restoredFromRevision: row.revision };
+  }).immediate();
 }
 
 export interface ConflictResolutionDecision { token: string; targetEntityId: string }
@@ -341,7 +724,7 @@ export function resolveAdminConflictGroups(db: Database.Database, revision: numb
   decisions: ConflictResolutionDecision[]) {
   return db.transaction(() => {
     const current = requireLibraryRevision(db, revision);
-    const state = buildAdminConflictResolutionState(db, current);
+    const state = buildAdminConflictResolutionState(db, current, listAdminSubmissions(db, current.entities, now));
     if (!decisions.length || new Set(decisions.map(decision => decision.token)).size !== decisions.length) {
       throw new LibraryAdminError(400, 'invalid_request');
     }
@@ -477,7 +860,8 @@ export function resolveAdminConflictGroups(db: Database.Database, revision: numb
 }
 
 function requireSubmission(db: Database.Database, id: number, token: string, publicEntities = listPlayerLibrary(db).entities,
-  reconcile = createSubmissionReconciler(publicEntities, readEntityRedirects(db, publicEntities)),
+  reconcile = createSubmissionReconciler(publicEntities, readEntityRedirects(db, publicEntities),
+    listActiveRejectionRules(db, Math.floor(Date.now() / 1000))),
   evidence: AutomaticIdentityEvidence = readAutomaticIdentityEvidence(db)) {
   const submission = readAdminSubmission(db, id, publicEntities, reconcile, evidence);
   if (submission.status !== 'pending') throw new LibraryAdminError(409, 'submission_not_pending');
@@ -504,7 +888,8 @@ export function reviewAdminSubmissions(db: Database.Database, revision: number, 
   refs: { id: number; submissionRevision: string }[], skipConflicts = false) {
   return db.transaction(() => {
     const current = requireLibraryRevision(db, revision);
-    const reconcile = createSubmissionReconciler(current.entities, current.entityRedirects);
+    const activeRejections = listActiveRejectionRules(db, now);
+    const reconcile = createSubmissionReconciler(current.entities, current.entityRedirects, activeRejections);
     const evidence = readAutomaticIdentityEvidence(db);
     const submissions = refs.map(ref => requireSubmission(db, ref.id, ref.submissionRevision, current.entities, reconcile, evidence));
     let nextRevision = revision;
@@ -520,7 +905,30 @@ export function reviewAdminSubmissions(db: Database.Database, revision: number, 
       if (conflicts.length && !skipConflicts) throw new LibraryAdminError(409, 'ownership_conflict', conflicts);
       for (const conflict of conflicts) for (const id of conflict.entityIds) blocked.add(id);
       const accepted = incoming.filter(entity => !blocked.has(entity.entityId));
-      if (accepted.length) nextRevision = publishEntities(db, additiveEntities(current.entities, accepted), current.entities, now);
+      const allDeleteRequests = submissions.flatMap(submission => submission.deleteRequests ?? []);
+      let nextEntities = accepted.length ? additiveEntities(current.entities, accepted) : structuredClone(current.entities);
+      let appliedDeleteCount = 0;
+      if (allDeleteRequests.length) {
+        const deleteMap = new Map<string, Set<string>>();
+        for (const req of allDeleteRequests) {
+          const set = deleteMap.get(req.entityId) ?? new Set<string>();
+          set.add(key(req.gameId));
+          deleteMap.set(req.entityId, set);
+        }
+        nextEntities = nextEntities.map(entity => {
+          const toDelete = deleteMap.get(entity.entityId);
+          if (!toDelete || !toDelete.size) return entity;
+          const filtered = entity.gameIds.filter(gid => !toDelete.has(key(gid)));
+          if (filtered.length !== entity.gameIds.length) {
+            appliedDeleteCount += (entity.gameIds.length - filtered.length);
+            return { ...entity, gameIds: filtered };
+          }
+          return entity;
+        });
+      }
+      if (accepted.length || appliedDeleteCount > 0) {
+        nextRevision = publishEntities(db, nextEntities, current.entities, now, undefined, undefined, 'review_approve');
+      }
     }
     const pendingIds: number[] = [];
     for (const submission of submissions) {
@@ -540,17 +948,23 @@ export function reviewAdminSubmissions(db: Database.Database, revision: number, 
           return { ...source, entityId: submittedEntityId };
         });
         const partial = skipped.length < submission.rawEntityCount;
-        db.prepare('UPDATE player_library_submissions SET payload_json=?,reviewed_at=?,review_reason=? WHERE id=?')
+        db.prepare('UPDATE player_library_submissions SET payload_json=?,reviewed_at=?,review_reason=?,review_note=? WHERE id=?')
           .run(partial ? JSON.stringify({ entities: remaining }) : row.payload_json, now,
-            partial || submission.reviewReason === 'admin_partially_approved' ? 'admin_partially_approved' : 'admin_conflicts_pending', submission.id);
+            partial || submission.reviewReason === 'admin_partially_approved' ? 'admin_partially_approved' : 'admin_conflicts_pending',
+            partial ? '部分通过，冲突项待处理' : '存在冲突待处理',
+            submission.id);
         pendingIds.push(submission.id);
       } else {
-        db.prepare('UPDATE player_library_submissions SET status=?,reviewed_at=?,review_reason=? WHERE id=?')
-          .run(action === 'approve' ? 'approved' : 'rejected', now, action === 'approve' ? 'admin_approved' : 'admin_rejected', submission.id);
+        const delCount = (submission.deleteRequests ?? []).length;
+        const note = action === 'approve'
+          ? (delCount > 0 ? `已审核通过（含删除 ${delCount} 个游戏ID）` : '已审核通过')
+          : '管理员已驳回';
+        db.prepare('UPDATE player_library_submissions SET status=?,reviewed_at=?,review_reason=?,review_note=? WHERE id=?')
+          .run(action === 'approve' ? 'approved' : 'rejected', now, action === 'approve' ? 'admin_approved' : 'admin_rejected', note, submission.id);
       }
     }
     const published = listPlayerLibrary(db);
-    const pendingReconcile = createSubmissionReconciler(published.entities, published.entityRedirects);
+    const pendingReconcile = createSubmissionReconciler(published.entities, published.entityRedirects, activeRejections);
     const pendingEvidence = readAutomaticIdentityEvidence(db);
     return { revision: nextRevision, reviewed: submissions.length, acceptedEntityCount, skippedEntityCount: skippedEntities.length,
       skippedEntities, conflicts, pendingSubmissionCount: pendingIds.length,

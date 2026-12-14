@@ -1,5 +1,6 @@
 import { canonicalizeIdentifiers, type PlayerEntity } from './player-library.js';
 import { canonicalEntityRedirects, type EntityRedirect } from './library-store.js';
+import { filterEntityByRejectionRules, type RejectionRule } from './library-rejection-rules.js';
 
 const fields = ['names', 'gameIds'] as const;
 type Field = typeof fields[number];
@@ -17,8 +18,12 @@ export interface SubmissionReconciliation {
   reason: 'entity_redirect' | 'name_match';
 }
 
-/** Resolve durable redirects, unique public name/alias matches, and skip empty-shell entries without gameIds. */
-export function createSubmissionReconciler(existing: readonly PlayerEntity[], entityRedirects: readonly EntityRedirect[] = []) {
+/** Resolve durable redirects, unique public name/alias matches, active rejection rules, and skip empty-shell entries without gameIds. */
+export function createSubmissionReconciler(
+  existing: readonly PlayerEntity[],
+  entityRedirects: readonly EntityRedirect[] = [],
+  rejectionRules: readonly RejectionRule[] = [],
+) {
   const redirects = new Map(canonicalEntityRedirects(existing, entityRedirects).map(item => [item.fromEntityId, item.toEntityId]));
   const byId = new Map(existing.map(entity => [entity.entityId, keys(entity)]));
   const publicOwnersByName = new Map<string, Set<string>>();
@@ -37,9 +42,10 @@ export function createSubmissionReconciler(existing: readonly PlayerEntity[], en
     const merged = new Map<string, PlayerEntity>();
     const mergedKeys = new Map<string, Keys>();
     let ignoredEmptyCount = 0;
+    let ignoredRejectedCount = 0;
 
     for (const source of incoming) {
-      const entity: PlayerEntity = { entityId: source.entityId, names: canonicalizeIdentifiers(source.names),
+      let entity: PlayerEntity = { entityId: source.entityId, names: canonicalizeIdentifiers(source.names),
         gameIds: canonicalizeIdentifiers(source.gameIds) };
       const submittedEntityId = entity.entityId;
       const redirected = redirects.get(entity.entityId);
@@ -60,6 +66,16 @@ export function createSubmissionReconciler(existing: readonly PlayerEntity[], en
           reconciliations.push({ submittedEntityId, entityId: onlyPublicId, reason: 'name_match' });
           entity.entityId = onlyPublicId;
         }
+      }
+
+      if (rejectionRules.length > 0) {
+        const filtered = filterEntityByRejectionRules(entity, byId, rejectionRules);
+        ignoredRejectedCount += filtered.droppedCount;
+        if (!filtered.entity) {
+          entityTargets.push('');
+          continue;
+        }
+        entity = filtered.entity;
       }
 
       // Skip 0-gameId empty shells unless they add a brand-new alias to an existing public player.
@@ -108,11 +124,16 @@ export function createSubmissionReconciler(existing: readonly PlayerEntity[], en
       return { entityId: entity.entityId, status, additions: added };
     });
     return { entities, entityTargets, entityChanges, reconciliations, rawEntityCount: incoming.length,
-      ignoredEmptyCount,
+      ignoredEmptyCount, ignoredRejectedCount,
       matchedEntityCount: reconciliations.length, unchangedCount, addedEntityCount, updatedEntityCount, additions };
   };
 }
 
-export function reconcileLibrarySubmission(existing: readonly PlayerEntity[], incoming: readonly PlayerEntity[], entityRedirects: readonly EntityRedirect[] = []) {
-  return createSubmissionReconciler(existing, entityRedirects)(incoming);
+export function reconcileLibrarySubmission(
+  existing: readonly PlayerEntity[],
+  incoming: readonly PlayerEntity[],
+  entityRedirects: readonly EntityRedirect[] = [],
+  rejectionRules: readonly RejectionRule[] = [],
+) {
+  return createSubmissionReconciler(existing, entityRedirects, rejectionRules)(incoming);
 }

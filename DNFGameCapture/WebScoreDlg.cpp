@@ -18,13 +18,19 @@ namespace {
     constexpr int kAppearanceExtraClientHeight = 300;
     constexpr int kBroadcasterPreviewClientHeight = 760;
     constexpr int kPlayerIdentityClientHeight = 720;
-    constexpr double kTargetVisualScale = 1.25;
+    // 统一占屏比例基准：2560x1440 显示器下视觉倍率 1.25
+    // （紧凑窗口 1550x875，占屏宽 60.5%、高 60.8%；展开日志 1813x875，占屏宽 70.8%、高 60.8%）。
+    // 在任意分辨率（1080P/2K/4K 等）和任意 Windows DPI 缩放下，均保持相同的占屏比例。
+    constexpr double kReferenceScreenWidth = 2560.0;
+    constexpr double kReferenceScreenHeight = 1440.0;
+    constexpr double kReferenceVisualScale = 1.25;
     constexpr COLORREF kWebViewBackgroundColor = RGB(20, 24, 30);
     constexpr UINT kWebViewLoadingControlId = 0x7F01;
     constexpr UINT_PTR kWebViewRetryTimerId = 0x7F12;
 
-    double GetDpiScaleForWindow(HWND hwnd)
+    UINT GetWindowDpiValue(HWND hwnd, UINT dpiOverride = 0)
     {
+        if (dpiOverride >= 48) return dpiOverride;
         UINT dpi = 96;
         HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
         if (user32 && hwnd) {
@@ -34,14 +40,106 @@ namespace {
             if (getDpiForWindow) dpi = getDpiForWindow(hwnd);
         }
         if (dpi == 0) dpi = 96;
-        return static_cast<double>(dpi) / 96.0;
+        return dpi;
     }
 
-    double GetDpiNormalizedWebZoom(HWND hwnd)
+    double GetDpiScaleForWindow(HWND hwnd, UINT dpiOverride = 0)
     {
-        double zoom = kTargetVisualScale / GetDpiScaleForWindow(hwnd);
-        if (zoom < 0.50) zoom = 0.50;
-        if (zoom > 2.00) zoom = 2.00;
+        return static_cast<double>(GetWindowDpiValue(hwnd, dpiOverride)) / 96.0;
+    }
+
+    bool GetMonitorMetricsForWindow(HWND hwnd, int& outMonW, int& outMonH, CRect* outWork = nullptr)
+    {
+        outMonW = 0;
+        outMonH = 0;
+        MONITORINFO mi = { sizeof(mi) };
+        HMONITOR monitor = hwnd
+            ? ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            : ::MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if (!monitor || !::GetMonitorInfo(monitor, &mi)) return false;
+        outMonW = mi.rcMonitor.right - mi.rcMonitor.left;
+        outMonH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if (outWork) *outWork = CRect(mi.rcWork);
+        return outMonW > 0 && outMonH > 0;
+    }
+
+    constexpr double kMinUserScaleMultiplier = 0.45;
+    constexpr double kMaxUserScaleMultiplier = 2.00;
+
+    CString GetWebWindowConfigIniPath()
+    {
+        wchar_t exePath[MAX_PATH] = {};
+        const DWORD len = ::GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) return L"";
+        CString dir(exePath);
+        const int slash = dir.ReverseFind(L'\\');
+        if (slash < 0) return L"";
+        return dir.Left(slash + 1) + L"config.ini";
+    }
+
+    double GetBaseScreenVisualScaleForWindow(HWND hwnd)
+    {
+        double baseScale = kReferenceVisualScale;
+        int monW = 0;
+        int monH = 0;
+        if (GetMonitorMetricsForWindow(hwnd, monW, monH)) {
+            const double screenScale = (std::min)(
+                static_cast<double>(monW) / kReferenceScreenWidth,
+                static_cast<double>(monH) / kReferenceScreenHeight);
+            if (screenScale > 0.0) {
+                baseScale = kReferenceVisualScale * screenScale;
+            }
+        }
+        if (baseScale < 0.45) baseScale = 0.45;
+        return baseScale;
+    }
+
+    double GetEffectiveVisualScaleForWindow(
+        HWND hwnd,
+        int refCssW,
+        int refCssH,
+        double userScaleMultiplier = 1.0)
+    {
+        double multiplier = userScaleMultiplier;
+        if (multiplier < kMinUserScaleMultiplier) multiplier = kMinUserScaleMultiplier;
+        if (multiplier > kMaxUserScaleMultiplier) multiplier = kMaxUserScaleMultiplier;
+
+        double desired = GetBaseScreenVisualScaleForWindow(hwnd) * multiplier;
+        int monW = 0;
+        int monH = 0;
+        CRect work;
+        if (GetMonitorMetricsForWindow(hwnd, monW, monH, &work)) {
+            if (hwnd && refCssW > 0 && refCssH > 0) {
+                CRect windowRect, clientRect;
+                ::GetWindowRect(hwnd, &windowRect);
+                ::GetClientRect(hwnd, &clientRect);
+                const int frameW = (std::max)(0, static_cast<int>(windowRect.Width() - clientRect.Width()));
+                const int frameH = (std::max)(0, static_cast<int>(windowRect.Height() - clientRect.Height()));
+                const int availW = (std::max)(640, static_cast<int>(work.Width() - 16 - frameW));
+                const int availH = (std::max)(420, static_cast<int>(work.Height() - 16 - frameH));
+                const double maxScaleW = static_cast<double>(availW) / static_cast<double>(refCssW);
+                const double maxScaleH = static_cast<double>(availH) / static_cast<double>(refCssH);
+                const double maxFit = (std::min)(maxScaleW, maxScaleH);
+                if (maxFit > 0.0 && desired > maxFit) desired = maxFit;
+            }
+        }
+        if (desired < 0.45) desired = 0.45;
+        return desired;
+    }
+
+    double GetDpiNormalizedWebZoom(
+        HWND hwnd,
+        int refCssW,
+        int refCssH,
+        double userScaleMultiplier = 1.0,
+        UINT dpiOverride = 0)
+    {
+        const double dpiScale = GetDpiScaleForWindow(hwnd, dpiOverride);
+        const double visualScale = GetEffectiveVisualScaleForWindow(
+            hwnd, refCssW, refCssH, userScaleMultiplier);
+        double zoom = visualScale / dpiScale;
+        if (zoom < 0.35) zoom = 0.35;
+        if (zoom > 3.00) zoom = 3.00;
         return zoom;
     }
 
@@ -69,10 +167,14 @@ void CWebScoreDlg::DoDataExchange(CDataExchange* pDX)
 
 BEGIN_MESSAGE_MAP(CWebScoreDlg, CDialogEx)
 	ON_WM_SIZE()
+    ON_WM_GETMINMAXINFO()
     ON_WM_SHOWWINDOW()
     ON_WM_TIMER()
     ON_WM_ERASEBKGND()
     ON_WM_CTLCOLOR()
+    ON_MESSAGE(WM_DPICHANGED, &CWebScoreDlg::OnDpiChanged)
+    ON_MESSAGE(WM_DISPLAYCHANGE, &CWebScoreDlg::OnDisplayChange)
+    ON_MESSAGE(WM_EXITSIZEMOVE, &CWebScoreDlg::OnExitSizeMove)
     ON_WM_CLOSE() // 🚨 【新增】：绑定点 X 的消息
 END_MESSAGE_MAP()
 
@@ -99,7 +201,8 @@ BOOL CWebScoreDlg::OnInitDialog()
     title.Format(L"DNF点将工具 - v%s", CURRENT_VERSION);
     SetWindowText(title);
 
-    // 去掉系统白色标题栏：拖动 / 最小化 / 关闭由网页顶栏发消息给本窗口处理。
+    // 去掉系统白色标题栏，但保留 WS_THICKFRAME + WM_NCCALCSIZE(0) 支持原生 8 方向自由拖拽缩放。
+    LoadUserWindowScale();
     ApplyBorderlessWindowStyle();
 
     InitWebView2();
@@ -242,6 +345,182 @@ void CWebScoreDlg::ApplyBorderlessWindowStyle()
     }
 }
 
+void CWebScoreDlg::LoadUserWindowScale()
+{
+    m_userScaleMultiplier = 1.0;
+    const CString iniPath = GetWebWindowConfigIniPath();
+    if (iniPath.IsEmpty()) return;
+    wchar_t buf[64] = {};
+    ::GetPrivateProfileStringW(L"WebWindow", L"ScaleMultiplier", L"1.0", buf, 64, iniPath);
+    const double parsed = _wtof(buf);
+    if (parsed >= kMinUserScaleMultiplier && parsed <= kMaxUserScaleMultiplier) {
+        m_userScaleMultiplier = parsed;
+    }
+}
+
+void CWebScoreDlg::SaveUserWindowScale() const
+{
+    const CString iniPath = GetWebWindowConfigIniPath();
+    if (iniPath.IsEmpty()) return;
+    CString val;
+    val.Format(L"%.4f", m_userScaleMultiplier);
+    ::WritePrivateProfileStringW(L"WebWindow", L"ScaleMultiplier", val, iniPath);
+}
+
+void CWebScoreDlg::ResetUserWindowScale()
+{
+    m_userResizing = false;
+    m_resizeEdge = 0;
+    m_userScaleMultiplier = 1.0;
+    m_webZoomCalibrated = false;
+    SaveUserWindowScale();
+    if (m_initialWindowSizeApplied) {
+        ApplyExpandedWindowSize();
+    }
+    ApplyDpiNormalizedZoom();
+    WriteWebHostDiagnostics(L"双击顶栏恢复默认占屏比例");
+}
+
+void CWebScoreDlg::BeginUserWindowResize(int edge)
+{
+    if (!m_hWnd || IsZoomed() || edge == 0) return;
+    ::GetCursorPos(&m_resizeStartCursor);
+    GetWindowRect(&m_resizeStartRect);
+    m_resizeEdge = edge;
+    m_userResizing = true;
+}
+
+void CWebScoreDlg::UpdateUserWindowResize()
+{
+    if (!m_hWnd || !m_userResizing || m_resizeEdge == 0) return;
+
+    POINT curPt = {};
+    if (!::GetCursorPos(&curPt)) return;
+
+    const int dx = curPt.x - m_resizeStartCursor.x;
+    const int dy = curPt.y - m_resizeStartCursor.y;
+
+    const int refCssW = (std::max)(1, GetReferenceClientWidth());
+    const int refCssH = (std::max)(1, GetReferenceClientHeight());
+    const double aspect = static_cast<double>(refCssW) / static_cast<double>(refCssH);
+
+    int maxW = 3840;
+    int maxH = 2160;
+    int monW = 0;
+    int monH = 0;
+    CRect work;
+    if (GetMonitorMetricsForWindow(m_hWnd, monW, monH, &work)) {
+        maxW = (std::max)(600, static_cast<int>(work.Width() - 8));
+        maxH = (std::max)(340, static_cast<int>(work.Height() - 8));
+    }
+
+    const double baseScale = GetBaseScreenVisualScaleForWindow(m_hWnd);
+    int minW = (std::max)(600, static_cast<int>(refCssW * baseScale * kMinUserScaleMultiplier + 0.5));
+    int minH = (std::max)(340, static_cast<int>(minW / aspect + 0.5));
+    if (minW > maxW) minW = maxW;
+    if (minH > maxH) minH = maxH;
+
+    const int startW = (std::max)(1, static_cast<int>(m_resizeStartRect.Width()));
+    const int startH = (std::max)(1, static_cast<int>(m_resizeStartRect.Height()));
+
+    int rawW = startW;
+    int rawH = startH;
+    const bool leftEdge = (m_resizeEdge == WMSZ_LEFT || m_resizeEdge == WMSZ_TOPLEFT || m_resizeEdge == WMSZ_BOTTOMLEFT);
+    const bool rightEdge = (m_resizeEdge == WMSZ_RIGHT || m_resizeEdge == WMSZ_TOPRIGHT || m_resizeEdge == WMSZ_BOTTOMRIGHT);
+    const bool topEdge = (m_resizeEdge == WMSZ_TOP || m_resizeEdge == WMSZ_TOPLEFT || m_resizeEdge == WMSZ_TOPRIGHT);
+    const bool bottomEdge = (m_resizeEdge == WMSZ_BOTTOM || m_resizeEdge == WMSZ_BOTTOMLEFT || m_resizeEdge == WMSZ_BOTTOMRIGHT);
+
+    if (leftEdge) rawW = startW - dx;
+    else if (rightEdge) rawW = startW + dx;
+
+    if (topEdge) rawH = startH - dy;
+    else if (bottomEdge) rawH = startH + dy;
+
+    const bool heightDriven = (m_resizeEdge == WMSZ_TOP || m_resizeEdge == WMSZ_BOTTOM);
+    const bool cornerDrag = (leftEdge || rightEdge) && (topEdge || bottomEdge);
+
+    int targetW = startW;
+    int targetH = startH;
+    if (heightDriven) {
+        targetH = (std::max)(minH, (std::min)(maxH, rawH));
+        targetW = static_cast<int>(targetH * aspect + 0.5);
+    }
+    else if (cornerDrag) {
+        const double deltaRatioW = fabs(static_cast<double>(rawW - startW)) / static_cast<double>(startW);
+        const double deltaRatioH = fabs(static_cast<double>(rawH - startH)) / static_cast<double>(startH);
+        if (deltaRatioH > deltaRatioW) {
+            targetH = (std::max)(minH, (std::min)(maxH, rawH));
+            targetW = static_cast<int>(targetH * aspect + 0.5);
+        }
+        else {
+            targetW = (std::max)(minW, (std::min)(maxW, rawW));
+            targetH = static_cast<int>(targetW / aspect + 0.5);
+        }
+    }
+    else {
+        targetW = (std::max)(minW, (std::min)(maxW, rawW));
+        targetH = static_cast<int>(targetW / aspect + 0.5);
+    }
+
+    if (targetW > maxW) {
+        targetW = maxW;
+        targetH = static_cast<int>(targetW / aspect + 0.5);
+    }
+    if (targetH > maxH) {
+        targetH = maxH;
+        targetW = static_cast<int>(targetH * aspect + 0.5);
+    }
+    if (targetW < minW) {
+        targetW = minW;
+        targetH = static_cast<int>(targetW / aspect + 0.5);
+    }
+    if (targetH < minH) {
+        targetH = minH;
+        targetW = static_cast<int>(targetH * aspect + 0.5);
+    }
+
+    int newX = leftEdge ? (m_resizeStartRect.right - targetW) : m_resizeStartRect.left;
+    int newY = topEdge ? (m_resizeStartRect.bottom - targetH) : m_resizeStartRect.top;
+
+    CRect curRect;
+    GetWindowRect(&curRect);
+    if (abs(curRect.left - newX) < 1 && abs(curRect.top - newY) < 1 &&
+        abs(curRect.Width() - targetW) < 1 && abs(curRect.Height() - targetH) < 1) {
+        return;
+    }
+
+    SetWindowPos(nullptr, newX, newY, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void CWebScoreDlg::EndUserWindowResize()
+{
+    if (!m_userResizing) return;
+    m_userResizing = false;
+    m_resizeEdge = 0;
+
+    CRect clientRect;
+    GetClientRect(&clientRect);
+    const int refCssW = (std::max)(1, GetReferenceClientWidth());
+    const int refCssH = (std::max)(1, GetReferenceClientHeight());
+    if (clientRect.Width() > 0 && clientRect.Height() > 0) {
+        const double actualScale = (std::min)(
+            static_cast<double>(clientRect.Width()) / static_cast<double>(refCssW),
+            static_cast<double>(clientRect.Height()) / static_cast<double>(refCssH));
+        const double baseScale = GetBaseScreenVisualScaleForWindow(m_hWnd);
+        double newMultiplier = baseScale > 0.0 ? (actualScale / baseScale) : 1.0;
+        if (newMultiplier < kMinUserScaleMultiplier) newMultiplier = kMinUserScaleMultiplier;
+        if (newMultiplier > kMaxUserScaleMultiplier) newMultiplier = kMaxUserScaleMultiplier;
+        m_userScaleMultiplier = newMultiplier;
+        SaveUserWindowScale();
+    }
+
+    GetMonitorMetricsForWindow(m_hWnd, m_lastMonitorWidth, m_lastMonitorHeight);
+    m_lastWindowDpi = GetWindowDpiValue(m_hWnd);
+    m_webZoomCalibrated = false;
+    ApplyDpiNormalizedZoom();
+    WriteWebHostDiagnostics(L"用户手动调整窗口大小");
+}
+
 bool CWebScoreDlg::HandleWindowChromeMessage(const CString& json)
 {
     if (json.Find(L"\"cmd_web_window_") < 0) return false;
@@ -250,6 +529,34 @@ bool CWebScoreDlg::HandleWindowChromeMessage(const CString& json)
         if (!IsZoomed()) {
             ::ReleaseCapture();
             SendMessage(WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        }
+        return true;
+    }
+    if (json.Find(L"\"cmd_web_window_reset_size\"") >= 0) {
+        ResetUserWindowScale();
+        return true;
+    }
+    if (json.Find(L"\"cmd_web_window_resize_move\"") >= 0) {
+        UpdateUserWindowResize();
+        return true;
+    }
+    if (json.Find(L"\"cmd_web_window_resize_end\"") >= 0) {
+        EndUserWindowResize();
+        return true;
+    }
+    if (json.Find(L"\"cmd_web_window_resize_") >= 0) {
+        int edge = 0;
+        if (json.Find(L"\"cmd_web_window_resize_top_left\"") >= 0) edge = WMSZ_TOPLEFT;
+        else if (json.Find(L"\"cmd_web_window_resize_top_right\"") >= 0) edge = WMSZ_TOPRIGHT;
+        else if (json.Find(L"\"cmd_web_window_resize_bottom_left\"") >= 0) edge = WMSZ_BOTTOMLEFT;
+        else if (json.Find(L"\"cmd_web_window_resize_bottom_right\"") >= 0) edge = WMSZ_BOTTOMRIGHT;
+        else if (json.Find(L"\"cmd_web_window_resize_left\"") >= 0) edge = WMSZ_LEFT;
+        else if (json.Find(L"\"cmd_web_window_resize_right\"") >= 0) edge = WMSZ_RIGHT;
+        else if (json.Find(L"\"cmd_web_window_resize_top\"") >= 0) edge = WMSZ_TOP;
+        else if (json.Find(L"\"cmd_web_window_resize_bottom\"") >= 0) edge = WMSZ_BOTTOM;
+
+        if (edge != 0) {
+            BeginUserWindowResize(edge);
         }
         return true;
     }
@@ -559,14 +866,49 @@ void CWebScoreDlg::InitWebView2()
     }
 }
 
-// 窗口拉伸时，网页跟着拉伸
+void CWebScoreDlg::OnGetMinMaxInfo(MINMAXINFO* lpMMI)
+{
+    CDialogEx::OnGetMinMaxInfo(lpMMI);
+    if (!lpMMI) return;
+    lpMMI->ptMinTrackSize.x = 600;
+    lpMMI->ptMinTrackSize.y = 340;
+
+    int monW = 0;
+    int monH = 0;
+    CRect work;
+    if (GetMonitorMetricsForWindow(m_hWnd, monW, monH, &work)) {
+        lpMMI->ptMaxTrackSize.x = work.Width();
+        lpMMI->ptMaxTrackSize.y = work.Height();
+    }
+}
+
+// 窗口拉伸时，网页跟着等比缩放铺满窗口
 void CWebScoreDlg::OnSize(UINT nType, int cx, int cy)
 {
 	CDialogEx::OnSize(nType, cx, cy);
 	if (m_webviewController != nullptr) {
 		CRect bounds(0, 0, cx, cy);
 		m_webviewController->put_Bounds(bounds);
-        if (!m_webZoomCalibrated) ApplyDpiNormalizedZoom();
+        if (cx > 0 && cy > 0) {
+            if (m_userResizing) {
+                const int refCssW = (std::max)(1, GetReferenceClientWidth());
+                const int refCssH = (std::max)(1, GetReferenceClientHeight());
+                const double liveScale = (std::min)(
+                    static_cast<double>(cx) / static_cast<double>(refCssW),
+                    static_cast<double>(cy) / static_cast<double>(refCssH));
+                const double dpiScale = GetDpiScaleForWindow(m_hWnd, m_pendingDpiOverride);
+                double liveZoom = liveScale / dpiScale;
+                if (liveZoom < 0.35) liveZoom = 0.35;
+                if (liveZoom > 3.00) liveZoom = 3.00;
+                if (fabs(liveZoom - m_currentWebZoom) >= 0.004) {
+                    m_currentWebZoom = liveZoom;
+                    m_webviewController->put_ZoomFactor(m_currentWebZoom);
+                }
+            }
+            else if (!m_webZoomCalibrated) {
+                ApplyDpiNormalizedZoom();
+            }
+        }
 	}
     LayoutWebViewLoadingLabel(cx, cy);
 }
@@ -742,32 +1084,92 @@ void CWebScoreDlg::ResizeWindowForClientSize(int targetClientW, int targetClient
 void CWebScoreDlg::ApplyDpiNormalizedZoom()
 {
     if (m_webviewController == nullptr) return;
-    // 以 Windows 125% 缩放下的旧版图1为视觉基准。
-    m_currentWebZoom = GetDpiNormalizedWebZoom(m_hWnd);
+    // 按屏幕分辨率与用户缩放倍率保持恒定占屏比例，并按当前系统 DPI 抵消缩放。
+    m_currentWebZoom = GetDpiNormalizedWebZoom(
+        m_hWnd, GetReferenceClientWidth(), GetReferenceClientHeight(),
+        m_userScaleMultiplier, m_pendingDpiOverride);
     m_webviewController->put_ZoomFactor(m_currentWebZoom);
+}
+
+LRESULT CWebScoreDlg::OnDpiChanged(WPARAM wParam, LPARAM lParam)
+{
+    (void)lParam;
+    m_pendingDpiOverride = static_cast<UINT>(HIWORD(wParam));
+    m_webZoomCalibrated = false;
+    if (m_initialWindowSizeApplied) {
+        ApplyExpandedWindowSize();
+    }
+    ApplyDpiNormalizedZoom();
+    WriteWebHostDiagnostics(L"显示器DPI变化重算缩放");
+    m_pendingDpiOverride = 0;
+    return 0;
+}
+
+LRESULT CWebScoreDlg::OnDisplayChange(WPARAM wParam, LPARAM lParam)
+{
+    (void)wParam;
+    (void)lParam;
+    m_webZoomCalibrated = false;
+    if (m_initialWindowSizeApplied) {
+        ApplyExpandedWindowSize();
+    }
+    ApplyDpiNormalizedZoom();
+    WriteWebHostDiagnostics(L"显示器分辨率变化重算尺寸");
+    return 0;
+}
+
+LRESULT CWebScoreDlg::OnExitSizeMove(WPARAM wParam, LPARAM lParam)
+{
+    (void)wParam;
+    (void)lParam;
+    if (!m_initialWindowSizeApplied) return 0;
+
+    if (m_userResizing) {
+        EndUserWindowResize();
+        return 0;
+    }
+
+    int monW = 0;
+    int monH = 0;
+    GetMonitorMetricsForWindow(m_hWnd, monW, monH);
+    const UINT currentDpi = GetWindowDpiValue(m_hWnd);
+    if ((monW > 0 && monW != m_lastMonitorWidth) ||
+        (monH > 0 && monH != m_lastMonitorHeight) ||
+        (currentDpi != m_lastWindowDpi)) {
+        m_webZoomCalibrated = false;
+        ApplyExpandedWindowSize();
+        ApplyDpiNormalizedZoom();
+        WriteWebHostDiagnostics(L"跨屏拖动切换显示器重算比例");
+    }
+    return 0;
 }
 
 bool CWebScoreDlg::CalibrateZoomFromWebMetrics(int innerWidth, int innerHeight, const CString& reason)
 {
-    if (m_webviewController == nullptr || innerWidth <= 0 || innerHeight <= 0) return false;
+    if (m_userResizing || m_webviewController == nullptr || innerWidth <= 0 || innerHeight <= 0) return false;
 
-    double actualZoom = m_currentWebZoom > 0.0 ? m_currentWebZoom : GetDpiNormalizedWebZoom(m_hWnd);
+    const int referenceClientWidth = GetReferenceClientWidth();
+    const int referenceClientHeight = GetReferenceClientHeight();
+
+    double actualZoom = m_currentWebZoom > 0.0
+        ? m_currentWebZoom
+        : GetDpiNormalizedWebZoom(m_hWnd, referenceClientWidth, referenceClientHeight,
+            m_userScaleMultiplier, m_pendingDpiOverride);
     double controllerZoom = 0.0;
     if (SUCCEEDED(m_webviewController->get_ZoomFactor(&controllerZoom)) && controllerZoom > 0.0) {
         actualZoom = controllerZoom;
     }
 
-    const int referenceClientWidth = GetReferenceClientWidth();
     const double widthRatio = static_cast<double>(innerWidth) /
         static_cast<double>(referenceClientWidth);
-    const double heightRatio = static_cast<double>(innerHeight) / static_cast<double>(kReferenceClientHeight);
+    const double heightRatio = static_cast<double>(innerHeight) / static_cast<double>(referenceClientHeight);
     double measuredRatio = widthRatio;
     if (heightRatio > 0.0 && heightRatio < measuredRatio) measuredRatio = heightRatio;
     if (measuredRatio <= 0.0) return false;
 
     double correctedZoom = actualZoom * measuredRatio;
-    if (correctedZoom < 0.50) correctedZoom = 0.50;
-    if (correctedZoom > 2.00) correctedZoom = 2.00;
+    if (correctedZoom < 0.35) correctedZoom = 0.35;
+    if (correctedZoom > 3.00) correctedZoom = 3.00;
 
     if (fabs(correctedZoom - actualZoom) < 0.015) return false;
 
@@ -775,7 +1177,7 @@ bool CWebScoreDlg::CalibrateZoomFromWebMetrics(int innerWidth, int innerHeight, 
     line.Format(L"[Web布局诊断][C++] 自动校正WebViewZoom：原因=%s；JS inner=%dx%d；目标CSS=%dx%d；原Zoom=%.3f；新Zoom=%.3f；说明=按前端实测视口反推，修正系统/兼容性DPI未被GetDpiForWindow捕获的额外缩放。",
         reason.GetString(),
         innerWidth, innerHeight,
-        referenceClientWidth, kReferenceClientHeight,
+        referenceClientWidth, referenceClientHeight,
         actualZoom, correctedZoom);
     WriteMatchLog(line);
 
@@ -797,7 +1199,16 @@ void CWebScoreDlg::WriteWebHostDiagnostics(const CString& reason)
     GetClientRect(&clientRect);
     GetWindowRect(&windowRect);
 
-    double zoom = GetDpiNormalizedWebZoom(m_hWnd);
+    int monW = 0;
+    int monH = 0;
+    GetMonitorMetricsForWindow(m_hWnd, monW, monH);
+    const double ratioW = monW > 0 ? (100.0 * windowRect.Width() / static_cast<double>(monW)) : 0.0;
+    const double ratioH = monH > 0 ? (100.0 * windowRect.Height() / static_cast<double>(monH)) : 0.0;
+
+    const double effectiveScale = GetEffectiveVisualScale();
+    double zoom = GetDpiNormalizedWebZoom(
+        m_hWnd, GetReferenceClientWidth(), GetReferenceClientHeight(),
+        m_userScaleMultiplier, m_pendingDpiOverride);
     if (m_webviewController != nullptr) {
         double actualZoom = 0.0;
         if (SUCCEEDED(m_webviewController->get_ZoomFactor(&actualZoom)) && actualZoom > 0.0) {
@@ -806,16 +1217,19 @@ void CWebScoreDlg::WriteWebHostDiagnostics(const CString& reason)
     }
 
     CString line;
-    line.Format(L"[Web布局诊断][C++] 原因=%s；exe版本=%s；exe路径=%s；窗口=%dx%d；client=%dx%d；DPI缩放=%.3f；WebViewZoom=%.3f；布局期望CSS=%dx%d；目标视觉缩放=%.3f。",
+    line.Format(L"[Web布局诊断][C++] 原因=%s；exe版本=%s；exe路径=%s；显示器=%dx%d；窗口=%dx%d(占屏=%.1f%%x%.1f%%)；client=%dx%d；DPI缩放=%.3f；WebViewZoom=%.3f；布局期望CSS=%dx%d；用户倍率=%.3f；目标视觉缩放=%.3f。",
         reason.GetString(),
         CURRENT_VERSION,
         exePath,
+        monW, monH,
         windowRect.Width(), windowRect.Height(),
+        ratioW, ratioH,
         clientRect.Width(), clientRect.Height(),
-        GetDpiScaleForWindow(m_hWnd),
+        GetDpiScaleForWindow(m_hWnd, m_pendingDpiOverride),
         zoom,
-        GetReferenceClientWidth(), kReferenceClientHeight,
-        kTargetVisualScale);
+        GetReferenceClientWidth(), GetReferenceClientHeight(),
+        m_userScaleMultiplier,
+        effectiveScale);
     WriteMatchLog(line);
 }
 
@@ -838,6 +1252,31 @@ void CWebScoreDlg::ApplyFixedWindowHeight()
 
 void CWebScoreDlg::ApplyExpandedWindowSize()
 {
+    const int targetClientHeight = GetReferenceClientHeight();
+
+    GetMonitorMetricsForWindow(m_hWnd, m_lastMonitorWidth, m_lastMonitorHeight);
+    m_lastWindowDpi = GetWindowDpiValue(m_hWnd, m_pendingDpiOverride);
+
+    const double effectiveScale = GetEffectiveVisualScale();
+    ResizeWindowForClientSize(
+        ScaleCssSizeToNativePixels(GetReferenceClientWidth(), effectiveScale),
+        ScaleCssSizeToNativePixels(targetClientHeight, effectiveScale));
+    ApplyDpiNormalizedZoom();
+}
+
+double CWebScoreDlg::GetEffectiveVisualScale() const
+{
+    return GetEffectiveVisualScaleForWindow(
+        m_hWnd, GetReferenceClientWidth(), GetReferenceClientHeight(), m_userScaleMultiplier);
+}
+
+int CWebScoreDlg::GetReferenceClientWidth() const
+{
+    return m_consolePanelExpanded ? kExpandedClientWidth : kCompactClientWidth;
+}
+
+int CWebScoreDlg::GetReferenceClientHeight() const
+{
     int targetClientHeight = m_aliasPopoverExpanded ? max(680, kReferenceClientHeight) : kReferenceClientHeight;
     if (m_appearanceExpanded) {
         targetClientHeight = max(targetClientHeight,
@@ -854,15 +1293,7 @@ void CWebScoreDlg::ApplyExpandedWindowSize()
     if (m_realtimeSyncExpanded) {
         targetClientHeight += kRealtimeSyncExtraClientHeight;
     }
-
-    ResizeWindowForClientSize(
-        ScaleCssSizeToNativePixels(GetReferenceClientWidth(), kTargetVisualScale),
-        ScaleCssSizeToNativePixels(targetClientHeight, kTargetVisualScale));
-}
-
-int CWebScoreDlg::GetReferenceClientWidth() const
-{
-    return m_consolePanelExpanded ? kExpandedClientWidth : kCompactClientWidth;
+    return targetClientHeight;
 }
 
 void CWebScoreDlg::SetAppearancePanelExpanded(bool expanded)

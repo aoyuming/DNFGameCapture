@@ -5,7 +5,7 @@ import { generateLicenseKey, isNativeLicenseKey, normalizeLicenseKey } from './a
 import { deviceIdSchema } from './schemas.js';
 import { LicenseVaultError } from './license-vault.js';
 import { createLicense, disableLicense, extendLicense, generateLicenseBatch, licenseAudit,
-  LicenseError, LICENSE_PRESETS, listLicenseDevices, listLicenses, MAX_LICENSE_BATCH, rebindLicense, recoverLicenseKey, revealLicense, setLicensePlayerNamePolicy } from './license-store.js';
+  LicenseError, LICENSE_PRESETS, listLicenseDevices, listLicenses, MAX_LICENSE_BATCH, rebindLicense, recoverLicenseKey, revealLicense, setLicenseLibraryPermission, setLicensePlayerNamePolicy } from './license-store.js';
 
 const requestId = z.string().min(8).max(80).regex(/^[A-Za-z0-9_-]+$/);
 const revision = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -64,6 +64,28 @@ export function createLicenseAdminApi(db: Database.Database, now: () => number) 
     const body = parse(guard.extend({ policy: z.enum(['none', 'remove_power_prefixes', 'merge_power_prefixes']) }).strict(), request.body);
     response.json({ ok: true, ...setLicensePlayerNamePolicy(db, idOf(request.params.id), body.policy,
       body.revision, body.requestId, now()) });
+  });
+  router.post('/:id/library-admin', (request, response) => {
+    const body = parse(guard.extend({
+      enabled: z.boolean().optional(),
+      requireReview: z.boolean().optional(),
+      mode: z.enum(['none', 'review', 'direct']).optional(),
+    }).strict(), request.body);
+    let libraryAdmin = false;
+    let librarySubmitReview = false;
+    if (body.mode !== undefined) {
+      libraryAdmin = body.mode === 'direct';
+      librarySubmitReview = body.mode === 'review';
+    } else if (body.enabled !== undefined) {
+      if (body.enabled) {
+        libraryAdmin = body.requireReview !== true;
+        librarySubmitReview = body.requireReview === true;
+      }
+    } else {
+      throw new LicenseError(400, 'invalid_request');
+    }
+    response.json({ ok: true, ...setLicenseLibraryPermission(db, idOf(request.params.id),
+      libraryAdmin, librarySubmitReview, body.revision, body.requestId, now()) });
   });
   router.post('/:id/disable', (request, response) => {
     const body = parse(z.object({ disabled: z.boolean(), revision: revision.optional(), requestId: requestId.optional() }).strict(), request.body);

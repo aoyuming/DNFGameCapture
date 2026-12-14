@@ -30,12 +30,14 @@ import { VoiceError } from './voices.js';
 export { createLicense, listLicenses } from './license-store.js';
 import { listPlayerLibrary, readAutomaticIdentityEvidence } from './library-store.js';
 import { reconcileLibrarySubmission } from './library-submission-reconcile.js';
+import { listActiveRejectionRules, listClientDeletedAdditions, type RejectionRule } from './library-rejection-rules.js';
 import { identityKey, type AutomaticIdentityEvidence } from './library-identity-policy.js';
 import { applyPlayerNamePolicy, projectPlayerNamePolicy } from './player-name-policy.js';
 import { canonicalEntityRedirects, type EntityRedirect } from './library-store.js';
 export { listPlayerLibrary } from './library-store.js';
 import {
-  LibraryAdminError, libraryReviewGuardSchema, mutatePublicLibrary, parseAdminEntities,
+  adminPublishPlayerLibrary, GameIdDeleteRequest, LibraryAdminError, libraryReviewGuardSchema,
+  listDeviceSubmissions, mutatePublicLibrary, normalizeDeleteRequests, parseAdminEntities,
   readAdminSubmission, reviewAdminSubmissions, revisionSchema, projectedLibrary,
 } from './library-admin-data.js';
 
@@ -48,8 +50,14 @@ const playerEntityInputSchema = z.object({
   names: z.array(playerNameSchema).min(1).max(MAX_PLAYER_ENTITY_VALUES),
   gameIds: z.array(identifierSchema).max(MAX_PLAYER_ENTITY_VALUES),
 }).strip();
+const deleteRequestInputSchema = z.object({
+  entityId: entityIdSchema.optional(),
+  playerName: identifierSchema,
+  gameId: identifierSchema,
+}).strip();
 const playerLibraryPayloadSchema = z.object({
   entities: z.array(playerEntityInputSchema).max(10_000),
+  deleteRequests: z.array(deleteRequestInputSchema).max(200).optional(),
 }).strict();
 const activateSchema = z.object({
   key: z.string().min(1).max(256),
@@ -144,13 +152,17 @@ function normalizeSubmittedEntities(
   return [...merged.values()];
 }
 
-function createPendingSignature(current: ReturnType<typeof listPlayerLibrary>, evidence: AutomaticIdentityEvidence) {
+function createPendingSignature(
+  current: ReturnType<typeof listPlayerLibrary>,
+  evidence: AutomaticIdentityEvidence,
+  rejectionRules: readonly RejectionRule[] = [],
+) {
   const redirects = new Map(current.entityRedirects.map(item => [item.fromEntityId, item.toEntityId]));
   const known = new Map(current.entities.map(entity => [entity.entityId, {
     names: new Set(canonicalValues(entity.names)), gameIds: new Set(canonicalValues(entity.gameIds)),
   }]));
   return (entities: PlayerEntity[], projection?: ReturnType<typeof projectedLibrary>): string => {
-    const reconciled = reconcileLibrarySubmission(current.entities, entities, current.entityRedirects).entities;
+    const reconciled = reconcileLibrarySubmission(current.entities, entities, current.entityRedirects, rejectionRules).entities;
     if (new Set(reconciled.map(entity => entity.entityId)).size !== reconciled.length) return submissionSignature(reconciled, redirects);
     const changed = reconciled.filter(entity => {
       const previous = known.get(redirects.get(entity.entityId) ?? entity.entityId);
@@ -167,17 +179,39 @@ function createPendingSignature(current: ReturnType<typeof listPlayerLibrary>, e
   };
 }
 
+function deleteRequestsSignature(deleteRequests: readonly GameIdDeleteRequest[]): string {
+  if (!deleteRequests.length) return '';
+  return JSON.stringify(
+    deleteRequests
+      .map(item => `${item.entityId}\0${identityKey(item.gameId)}`)
+      .sort(),
+  );
+}
+
 function findPendingSubmission(db: Database.Database, deviceId: string, signature: string,
-  signatureOf: ReturnType<typeof createPendingSignature>): number | undefined {
-  const rows = db.prepare(`SELECT id,payload_json FROM player_library_submissions
-    WHERE device_id=? AND status='pending' ORDER BY id`).iterate(deviceId) as Iterable<{ id: number; payload_json: string }>;
+  signatureOf: ReturnType<typeof createPendingSignature>,
+  deleteSig: string,
+  current: ReturnType<typeof listPlayerLibrary>): number | undefined {
+  const rows = db.prepare(`SELECT id,payload_json,delete_requests_json FROM player_library_submissions
+    WHERE device_id=? AND status='pending' ORDER BY id`).iterate(deviceId) as Iterable<{ id: number; payload_json: string; delete_requests_json?: string }>;
   for (const row of rows) {
     if (Buffer.byteLength(row.payload_json, 'utf8') > MAX_LIBRARY_BYTES) continue;
-    let entities: PlayerEntity[];
+    let entities: PlayerEntity[] = [];
     try {
-      entities = parseAdminEntities(JSON.parse(row.payload_json), index => `submission-${row.id}-${index}`);
+      const parsed = JSON.parse(row.payload_json) as { entities?: unknown };
+      if (Array.isArray(parsed?.entities) && parsed.entities.length === 0) {
+        entities = [];
+      } else {
+        entities = parseAdminEntities(parsed, index => `submission-${row.id}-${index}`);
+      }
     } catch { continue; }
-    if (signatureOf(entities) === signature) return row.id;
+    let rowDeleteSig = '';
+    try {
+      const rawDeletes = row.delete_requests_json ? JSON.parse(row.delete_requests_json) : [];
+      const normalizedDeletes = normalizeDeleteRequests(current.entities, current.entityRedirects, Array.isArray(rawDeletes) ? rawDeletes : []);
+      rowDeleteSig = deleteRequestsSignature(normalizedDeletes);
+    } catch { rowDeleteSig = ''; }
+    if (signatureOf(entities) === signature && rowDeleteSig === deleteSig) return row.id;
   }
   return undefined;
 }
@@ -220,7 +254,7 @@ export function loadSession(
   if (getActiveClientBan(db, [deviceId], nowSec)) return null;
   const row = db.prepare(
     `SELECT s.device_id, s.expires_at, l.id, l.key_hash, l.expires_at AS license_expires_at,
-            l.player_name_policy,
+            l.player_name_policy, l.library_admin, l.library_submit_review,
             l.disabled_at, l.bound_device_id
      FROM auth_sessions AS s
      JOIN licenses AS l ON l.id = s.license_id
@@ -234,6 +268,8 @@ export function loadSession(
     disabled_at: number | null;
     bound_device_id: string | null;
     player_name_policy: LicenseRecord['playerNamePolicy'];
+    library_admin: number;
+    library_submit_review: number;
   } | undefined;
   if (!row || nowSec >= row.expires_at || row.bound_device_id !== deviceId) return null;
   const license: LicenseRecord = {
@@ -243,6 +279,8 @@ export function loadSession(
     disabledAt: row.disabled_at,
     boundDeviceId: row.bound_device_id,
     playerNamePolicy: row.player_name_policy,
+    libraryAdmin: row.library_admin === 1,
+    librarySubmitReview: row.library_submit_review === 1,
   };
   if (!isLicenseUsable(license, nowSec).ok) return null;
   db.prepare('UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ?').run(nowSec, hashSessionToken(token));
@@ -344,10 +382,12 @@ function authResponse(
     licenseExpiresAt: license.expiresAt ?? 0xFFFFFFFF,
     ocrDisabledUntil: currentPolicy(options.db, deviceId),
     playerNamePolicy: license.playerNamePolicy,
+    libraryAdmin: license.libraryAdmin === true,
+    librarySubmitReview: license.librarySubmitReview === true,
     capabilities: [
       'server_auth_v2',
       'player_library_v2',
-      'player_library_submit_review',
+      'player_library_admin_mirror',
       'ocr_policy_v1',
     ],
   };
@@ -365,6 +405,10 @@ function handleError(
   }
   if (error instanceof VoiceError) {
     response.status(error.status).json({ ok: false, code: error.code });
+    return;
+  }
+  if (error instanceof LibraryAdminError) {
+    response.status(error.status).json({ ok: false, code: error.code, conflicts: error.conflicts });
     return;
   }
   if (error instanceof V2RequestError || error instanceof LicenseError) {
@@ -421,8 +465,23 @@ export function createV2Api(options: V2ApiOptions): Router {
     try {
       const session = (request as Request & { v2Session: SessionContext }).v2Session;
       const library = playerLibraryForPolicy(listPlayerLibrary(options.db), session.license.playerNamePolicy);
-      if (jsonByteLength(library) > MAX_LIBRARY_BYTES) throw new V2RequestError(413, 'library_too_large');
-      response.json({ ok: true, ...library, aliasAppendSupported: true });
+      const deletedAdditions = listClientDeletedAdditions(
+        options.db,
+        options.now(),
+        library.entities,
+        library.entityRedirects,
+      );
+      const payload = {
+        ok: true,
+        ...library,
+        deletedAdditions,
+        libraryAdmin: session.license.libraryAdmin === true,
+        librarySubmitReview: session.license.librarySubmitReview === true,
+        authoritativeCloud: !session.license.libraryAdmin && !session.license.librarySubmitReview,
+        aliasAppendSupported: true,
+      };
+      if (jsonByteLength(payload) > MAX_LIBRARY_BYTES) throw new V2RequestError(413, 'library_too_large');
+      response.json(payload);
     } catch (error) {
       next(error);
     }
@@ -443,42 +502,91 @@ export function createV2Api(options: V2ApiOptions): Router {
     }
   });
 
-  router.post('/player-library/submit', requireSession(options), (request, response, next) => {
+  router.post('/player-library/admin-publish', requireSession(options), (request, response, next) => {
     try {
+      const session = (request as Request & { v2Session: SessionContext }).v2Session;
+      if (!session.license.libraryAdmin) {
+        throw new V2RequestError(403, 'admin_required');
+      }
       const parsed = playerLibraryPayloadSchema.safeParse(request.body);
       if (!parsed.success || jsonByteLength(request.body) > MAX_LIBRARY_BYTES) {
         throw new V2RequestError(400, 'invalid_library');
       }
+      const result = adminPublishPlayerLibrary(
+        options.db,
+        parsed.data.entities,
+        options.now(),
+        `client_admin:${session.deviceId}`,
+      );
+      response.json({ ok: true, ...result });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/player-library/my-submissions', requireSession(options), (request, response, next) => {
+    try {
       const session = (request as Request & { v2Session: SessionContext }).v2Session;
+      const submissions = listDeviceSubmissions(options.db, session.deviceId, 25);
+      response.json({ ok: true, submissions });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/player-library/submit', requireSession(options), (request, response, next) => {
+    try {
+      const session = (request as Request & { v2Session: SessionContext }).v2Session;
+      if (!session.license.libraryAdmin && !session.license.librarySubmitReview) {
+        throw new V2RequestError(403, 'submissions_disabled');
+      }
+      const parsed = playerLibraryPayloadSchema.safeParse(request.body);
+      if (!parsed.success || jsonByteLength(request.body) > MAX_LIBRARY_BYTES) {
+        throw new V2RequestError(400, 'invalid_library');
+      }
       const normalized = applyPlayerNamePolicy(
         normalizeSubmittedEntities(parsed.data.entities),
         session.license.playerNamePolicy,
       );
+      const rawDeleteRequests = parsed.data.deleteRequests ?? [];
       const result = options.db.transaction(() => {
         const current = listPlayerLibrary(options.db);
-        if (!normalized.length) return { ok: true, status: 'no_changes', revision: current.revision,
-          identifierConflictCount: 0, ownershipConflictCount: 0 };
-        const analysis = reconcileLibrarySubmission(current.entities, normalized, current.entityRedirects);
+        const validDeleteRequests = normalizeDeleteRequests(current.entities, current.entityRedirects, rawDeleteRequests);
+        if (!normalized.length && !validDeleteRequests.length) {
+          return { ok: true, status: 'no_changes', revision: current.revision,
+            identifierConflictCount: 0, ownershipConflictCount: 0, deleteRequestCount: 0 };
+        }
+        const activeRejections = listActiveRejectionRules(options.db, options.now());
+        const analysis = reconcileLibrarySubmission(current.entities, normalized, current.entityRedirects, activeRejections);
         const effectiveEntities = analysis.entities;
-        if (!effectiveEntities.length) return { ok: true, status: 'no_changes', revision: current.revision,
-          identifierConflictCount: 0, ownershipConflictCount: 0 };
         const evidence = readAutomaticIdentityEvidence(options.db);
         const projection = projectedLibrary(current.entities, effectiveEntities, evidence);
         const counts = { revision: current.revision,
           identifierConflictCount: projection.conflicts.filter(conflict => conflict.kind !== 'names').length,
-          ownershipConflictCount: projection.conflicts.length };
-        if (!analysis.addedEntityCount && !analysis.updatedEntityCount &&
-          !projection.conflicts.length && !projection.automaticGroups.length) {
+          ownershipConflictCount: projection.conflicts.length,
+          deleteRequestCount: validDeleteRequests.length };
+        const hasEntityChanges = effectiveEntities.length > 0 && (
+          analysis.addedEntityCount > 0 || analysis.updatedEntityCount > 0 ||
+          projection.conflicts.length > 0 || projection.automaticGroups.length > 0
+        );
+        if (!hasEntityChanges && !validDeleteRequests.length) {
           return { ok: true, status: 'no_changes', ...counts };
         }
-        const signatureOf = createPendingSignature(current, evidence);
-        const pendingId = findPendingSubmission(options.db, session.deviceId, signatureOf(effectiveEntities, projection), signatureOf);
+        const storedEntities = hasEntityChanges ? effectiveEntities : [];
+        const signatureOf = createPendingSignature(current, evidence, activeRejections);
+        const delSig = deleteRequestsSignature(validDeleteRequests);
+        const pendingId = findPendingSubmission(options.db, session.deviceId, signatureOf(storedEntities, projection), signatureOf, delSig, current);
         if (pendingId !== undefined) return { ok: true, status: 'already_pending', submissionId: pendingId, ...counts };
-        // Store reconciled non-empty entities so 0-gameId shells and already-matched names never pollute pending review.
+        // Store reconciled non-empty entities and verified explicit delete requests.
         const inserted = options.db.prepare(
-          `INSERT INTO player_library_submissions (device_id, payload_json, status, created_at)
-           VALUES (?, ?, 'pending', ?)`,
-        ).run(session.deviceId, JSON.stringify({ entities: effectiveEntities } satisfies { entities: PlayerEntity[] }), options.now());
+          `INSERT INTO player_library_submissions (device_id, payload_json, delete_requests_json, status, created_at, client_visible)
+           VALUES (?, ?, ?, 'pending', ?, 1)`,
+        ).run(
+          session.deviceId,
+          JSON.stringify({ entities: storedEntities } satisfies { entities: PlayerEntity[] }),
+          JSON.stringify(validDeleteRequests),
+          options.now(),
+        );
         return { ok: true, status: 'pending_review', submissionId: Number(inserted.lastInsertRowid), ...counts };
       }).immediate();
       response.status(result.status === 'pending_review' ? 202 : 200).json(result);

@@ -3,10 +3,12 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { listPlayerLibrary, readAutomaticIdentityEvidence } from './library-store.js';
 import {
-  adminEntitySchema, buildAdminConflictResolutionState, editAdminSubmission, entityIdSchema, LIBRARY_ADMIN_MAX_BYTES, LibraryAdminError,
-  listAdminSubmissions, mergePublicLibrary, mutatePublicLibrary, parseAdminEntities, parseLibraryImport, projectedLibrary,
-  readAdminSubmission, requireLibraryRevision, resolveAdminConflictGroups, reviewAdminSubmissions, revisionSchema,
+  adminEntitySchema, buildAdminConflictResolutionState, editAdminSubmission, entityIdSchema, gameIdOwnershipConflicts, LIBRARY_ADMIN_MAX_BYTES, LibraryAdminError,
+  listAdminSubmissions, listLibrarySnapshots, mergePublicLibrary, mutatePublicLibrary, parseAdminEntities, parseLibraryImport, projectedLibrary,
+  readAdminSubmission, rejectAdminAddition, requireLibraryRevision, resolveAdminConflictGroups, reviewAdminSubmissions,
+  revisionSchema, revokeAdminRejection, rollbackLibrarySnapshot,
 } from './library-admin-data.js';
+import { listActiveRejectionRules } from './library-rejection-rules.js';
 
 const guarded = z.object({ revision: revisionSchema }).strict();
 const writeEntity = guarded.extend({ entity: adminEntitySchema });
@@ -26,6 +28,14 @@ const resolveConflictsBody = guarded.extend({
   groups: z.array(conflictDecision).min(1).max(100),
   confirm: z.literal(true),
 }).strict().refine(body => new Set(body.groups.map(group => group.token)).size === body.groups.length);
+const rejectAdditionBody = z.object({
+  kind: z.enum(['game_id', 'alias', 'player']),
+  entityId: entityIdSchema.nullable().optional(),
+  targetName: z.string().trim().min(1).max(128),
+  value: z.string().trim().max(128).optional(),
+  cooldownDays: z.number().int().min(1).max(3650).nullable().default(30),
+  clientDelete: z.boolean().default(false),
+}).strict().refine(body => body.kind === 'player' || (typeof body.value === 'string' && body.value.trim().length > 0));
 function parse<T>(schema: z.ZodType<T>, body: unknown): T {
   const parsed = schema.safeParse(body);
   if (!parsed.success) throw new LibraryAdminError(400, 'invalid_request');
@@ -43,9 +53,13 @@ export function createLibraryAdminApi(db: Database.Database, now: () => number) 
   router.use(express.json({ limit: `${LIBRARY_ADMIN_MAX_BYTES + 32768}b` }));
   router.get('/state', (request, response) => {
     const result = db.transaction(() => {
+      const nowSec = now();
       const library = listPlayerLibrary(db);
-      const submissions = listAdminSubmissions(db, library.entities);
+      const submissions = listAdminSubmissions(db, library.entities, nowSec);
       const conflictResolutionGroups = buildAdminConflictResolutionState(db, library, submissions).groups;
+      const rejectionRules = listActiveRejectionRules(db, nowSec);
+      const publicGameIdDuplicates = gameIdOwnershipConflicts(library.entities);
+      const snapshots = listLibrarySnapshots(db);
       const conflictResolutionStats = {
         uniqueNameTargets: conflictResolutionGroups.filter(group => group.kind === 'unique_name_target').length,
         newNameTargets: conflictResolutionGroups.filter(group => group.kind === 'new_name_target').length,
@@ -54,17 +68,49 @@ export function createLibraryAdminApi(db: Database.Database, now: () => number) 
       };
       const q = queryText(request.query.q); const pendingQ = queryText(request.query.pendingQ);
       const filter = request.query.filter;
+      const matchesFilter = (item: typeof submissions[number]) => {
+        if (filter === 'conflict') return !item.valid || item.conflicts.length > 0;
+        if (filter === 'clean') return item.valid && !item.conflicts.length;
+        if (filter === 'updates_only') return item.valid && !item.conflicts.length && item.addedEntityCount === 0 && item.updatedEntityCount > 0;
+        if (filter === 'has_new_player') return item.valid && item.addedEntityCount > 0;
+        return true;
+      };
       return { revision: library.revision, entityRedirects: library.entityRedirects, entities: library.entities.filter(entity => matches(entity, q)),
         submissions: submissions.filter(item => (!pendingQ || item.deviceId.toLocaleLowerCase().includes(pendingQ) ||
           item.sourceBroadcasterName?.toLocaleLowerCase().includes(pendingQ) || item.entities.some(entity => matches(entity, pendingQ))) &&
-          (filter === 'conflict' ? !item.valid || item.conflicts.length > 0 : filter === 'clean' ? item.valid && !item.conflicts.length : true)),
+          matchesFilter(item)),
         conflictResolutionGroups,
         conflictResolutionStats,
+        rejectionRules,
+        publicGameIdDuplicates,
+        snapshots,
         stats: { pending: submissions.length, conflicts: submissions.filter(item => !item.valid || item.conflicts.length > 0).length,
           pendingGameIds: submissions.reduce((total, item) => total + item.entities.reduce((sum, entity) => sum + entity.gameIds.length, 0), 0),
           entities: library.entities.length, gameIds: library.entities.reduce((sum, entity) => sum + entity.gameIds.length, 0) } };
     })();
     response.json({ ok: true, ...result });
+  });
+  router.post('/rejections', (request, response) => {
+    const body = parse(rejectAdditionBody, request.body);
+    response.status(201).json({
+      ok: true,
+      ...rejectAdminAddition(db, now(), {
+        kind: body.kind,
+        entityId: body.entityId ?? null,
+        targetName: body.targetName,
+        value: body.value ?? '',
+        cooldownDays: body.cooldownDays === undefined ? 30 : body.cooldownDays,
+        clientDelete: body.clientDelete ?? false,
+      }),
+    });
+  });
+  router.delete('/rejections/:id', (request, response) => {
+    const id = submissionId(request.params.id);
+    response.json({ ok: true, ...revokeAdminRejection(db, id, now()) });
+  });
+  router.post('/snapshots/:id/rollback', (request, response) => {
+    const id = submissionId(request.params.id);
+    response.json({ ok: true, ...rollbackLibrarySnapshot(db, id, now()) });
   });
   router.post('/conflicts/resolve', (request, response) => {
     const body = parse(resolveConflictsBody, request.body);

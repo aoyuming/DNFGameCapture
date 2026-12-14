@@ -41,10 +41,14 @@ protected:
 	virtual void DoDataExchange(CDataExchange* pDX);    // DDX/DDV 支持
 	virtual BOOL OnInitDialog();
 	afx_msg void OnSize(UINT nType, int cx, int cy);
+	afx_msg void OnGetMinMaxInfo(MINMAXINFO* lpMMI);
 	afx_msg void OnShowWindow(BOOL bShow, UINT nStatus);
 	afx_msg void OnTimer(UINT_PTR nIDEvent);
 	afx_msg BOOL OnEraseBkgnd(CDC* pDC);
 	afx_msg HBRUSH OnCtlColor(CDC* pDC, CWnd* pWnd, UINT nCtlColor);
+	afx_msg LRESULT OnDpiChanged(WPARAM wParam, LPARAM lParam);
+	afx_msg LRESULT OnDisplayChange(WPARAM wParam, LPARAM lParam);
+	afx_msg LRESULT OnExitSizeMove(WPARAM wParam, LPARAM lParam);
 
 	// 🚨 【新增】：拦截各种会导致窗口消失的按键和动作
 	virtual void OnCancel();
@@ -68,6 +72,15 @@ private:
 	bool m_initialWindowSizeApplied = false;
 	double m_currentWebZoom = 0.0;
 	bool m_webZoomCalibrated = false;
+	double m_userScaleMultiplier = 1.0;
+	bool m_userResizing = false;
+	int m_resizeEdge = 0;
+	POINT m_resizeStartCursor = { 0, 0 };
+	CRect m_resizeStartRect;
+	int m_lastMonitorWidth = 0;
+	int m_lastMonitorHeight = 0;
+	UINT m_lastWindowDpi = 0;
+	UINT m_pendingDpiOverride = 0;
 	bool m_webViewPageReady = false;
 	HRESULT m_lastWebMessageFailure = S_OK;
 	ULONGLONG m_lastWebMessageFailureTick = 0;
@@ -91,5 +104,13 @@ private:
 	void ApplyExpandedWindowSize();
 	void ApplyBorderlessWindowStyle();
 	bool HandleWindowChromeMessage(const CString& json);
+	void LoadUserWindowScale();
+	void SaveUserWindowScale() const;
+	void ResetUserWindowScale();
+	void BeginUserWindowResize(int edge);
+	void UpdateUserWindowResize();
+	void EndUserWindowResize();
+	double GetEffectiveVisualScale() const;
 	int GetReferenceClientWidth() const;
+	int GetReferenceClientHeight() const;
 };

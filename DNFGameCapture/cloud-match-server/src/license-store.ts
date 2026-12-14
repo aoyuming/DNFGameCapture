@@ -30,16 +30,26 @@ function boundedTime(value: number): number {
 export interface ManagedLicense extends LicenseRecord {
   label: string; createdAt: number; updatedAt: number; revision: number;
   activationMode: 'fixed' | 'first_use'; durationSeconds: number | null; activatedAt: number | null; hasKey: boolean;
+  libraryAdmin: boolean;
+  librarySubmitReview: boolean;
 }
+type StoredLicenseRow = Omit<ManagedLicense, 'hasKey' | 'libraryAdmin' | 'librarySubmitReview'> & {
+  keyCiphertext: string | null;
+  libraryAdmin: number;
+  librarySubmitReview: number;
+};
 type StoredLicense = Omit<ManagedLicense, 'hasKey'> & { keyCiphertext: string | null };
 const columns = `id,key_hash AS keyHash,label,expires_at AS expiresAt,disabled_at AS disabledAt,
   bound_device_id AS boundDeviceId,created_at AS createdAt,updated_at AS updatedAt,revision,
-  player_name_policy AS playerNamePolicy,
+  player_name_policy AS playerNamePolicy,library_admin AS libraryAdmin,library_submit_review AS librarySubmitReview,
   activation_mode AS activationMode,duration_seconds AS durationSeconds,activated_at AS activatedAt,key_ciphertext AS keyCiphertext`;
+function hydrateLicense(row: StoredLicenseRow): StoredLicense {
+  return { ...row, libraryAdmin: row.libraryAdmin === 1, librarySubmitReview: row.librarySubmitReview === 1 };
+}
 function storedLicense(db: Database.Database, id: number): StoredLicense {
-  const row = db.prepare(`SELECT ${columns} FROM licenses WHERE id=?`).get(id) as StoredLicense | undefined;
+  const row = db.prepare(`SELECT ${columns} FROM licenses WHERE id=?`).get(id) as StoredLicenseRow | undefined;
   if (!row) throw new LicenseError(404, 'license_not_found');
-  return row;
+  return hydrateLicense(row);
 }
 function publicLicense(row: StoredLicense) {
   const { keyHash: _hash, keyCiphertext, ...publicFields } = row;
@@ -47,7 +57,7 @@ function publicLicense(row: StoredLicense) {
 }
 export function getManagedLicense(db: Database.Database, id: number) { return publicLicense(storedLicense(db, id)); }
 export function listLicenses(db: Database.Database) {
-  return (db.prepare(`SELECT ${columns} FROM licenses ORDER BY id DESC`).all() as StoredLicense[]).map(publicLicense);
+  return (db.prepare(`SELECT ${columns} FROM licenses ORDER BY id DESC`).all() as StoredLicenseRow[]).map(row => publicLicense(hydrateLicense(row)));
 }
 function audit(db: Database.Database, id: number, action: string, now: number, details: object) {
   db.prepare('INSERT INTO license_audit(license_id,action,created_at,details_json) VALUES(?,?,?,?)').run(id, action, now, JSON.stringify(details));
@@ -204,6 +214,45 @@ export function setLicensePlayerNamePolicy(
     return id;
   });
   return { license: getManagedLicense(db, id), replayed: result.replayed };
+}
+
+export function setLicenseLibraryPermission(
+  db: Database.Database,
+  id: number,
+  libraryAdmin: boolean,
+  librarySubmitReview: boolean,
+  revision: number,
+  requestId: string,
+  now: number,
+) {
+  // Direct admin write takes precedence; review-required submit applies when not direct admin.
+  const nextAdmin = libraryAdmin;
+  const nextSubmitReview = libraryAdmin ? false : librarySubmitReview;
+  const result = operation(db, requestId, { action: 'library_admin', id, libraryAdmin: nextAdmin, librarySubmitReview: nextSubmitReview, revision }, now, () => {
+    const row = storedLicense(db, id); verifyRevision(row, revision);
+    if (row.libraryAdmin !== nextAdmin || row.librarySubmitReview !== nextSubmitReview) {
+      db.prepare('UPDATE licenses SET library_admin=?,library_submit_review=?,updated_at=?,revision=revision+1 WHERE id=?')
+        .run(nextAdmin ? 1 : 0, nextSubmitReview ? 1 : 0, now, id);
+      const modeOf = (admin: boolean, review: boolean) => admin ? '管理员直写(免审核)' : review ? '允许推送(需审核)' : '仅同步(禁止推送)';
+      audit(db, id, 'library_admin', now, {
+        before: modeOf(row.libraryAdmin, row.librarySubmitReview),
+        after: modeOf(nextAdmin, nextSubmitReview),
+      });
+    }
+    return id;
+  });
+  return { license: getManagedLicense(db, id), replayed: result.replayed };
+}
+
+export function setLicenseLibraryAdmin(
+  db: Database.Database,
+  id: number,
+  enabled: boolean,
+  revision: number,
+  requestId: string,
+  now: number,
+) {
+  return setLicenseLibraryPermission(db, id, enabled, false, revision, requestId, now);
 }
 
 function hasEquivalentLegacyLicense(db: Database.Database, key: string): boolean {

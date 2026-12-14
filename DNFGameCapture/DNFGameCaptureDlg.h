@@ -58,7 +58,7 @@ struct PlayerIdentityGroupRecord {
 #pragma comment(lib, "urlmon.lib")
 
 // 定义你当前软件的版本号，以及你服务器上 update.txt 的网址  
-#define CURRENT_VERSION L"6.1.0"    //当前版本号
+#define CURRENT_VERSION L"6.1.1"    //当前版本号
 #define BRIDGE_VERSION  L"2.3.4" //桥接更新版本号
 #define UPDATE_CHECK_URL_V1 L"https://dnf-capture-update.oss-cn-beijing.aliyuncs.com/update.txt"//第一版单EXE更新版本地址
 #define UPDATE_CHECK_URL_V2 L"https://dnf-capture-update.oss-cn-beijing.aliyuncs.com/update_v2.txt"
@@ -104,6 +104,7 @@ struct PlayerIdentityGroupRecord {
 #define WM_STARTUP_STAGE (WM_USER + 119)
 #define WM_CLOUD_PROGRESS (WM_USER + 120)
 #define WM_ALIAS_MANUAL_SYNC_RESULT (WM_USER + 121)
+#define WM_MY_LIBRARY_SUBMISSIONS_RESULT (WM_USER + 122)
 #define WM_KILL_FX_SYNC (WM_USER + 140) // kill display settings saved: show/hide fullscreen fx window
 
 // =========================================================
@@ -282,6 +283,7 @@ protected:
     afx_msg LRESULT OnStartupStage(WPARAM wParam, LPARAM lParam);
     afx_msg LRESULT OnCloudProgress(WPARAM wParam, LPARAM lParam);
     afx_msg LRESULT OnAliasManualSyncResult(WPARAM wParam, LPARAM lParam);
+    afx_msg LRESULT OnMyLibrarySubmissionsResult(WPARAM wParam, LPARAM lParam);
 
     void RunStartupStage(int stage);
     void StartStartupBootstrap();
@@ -291,7 +293,8 @@ protected:
     void SendCloudProgress(const CString& task, const CString& phase,
         int progress, const CString& message, bool indeterminate = false);
     void StartManualAliasDbSync(bool pull, const std::string& aliasDbPayload = {},
-        int mainCount = 0, int pairCount = 0);
+        int mainCount = 0, int pairCount = 0, const std::string& deleteRequestsJson = {});
+    void FetchMyLibrarySubmissions();
 
     std::vector<CString> m_autoExpandedNodes; // 【新增】：记忆刚才修改过，需要临时展开3秒的选手
 
@@ -657,6 +660,8 @@ private:
     std::uint64_t m_playerLibraryLastSentRevision = 0;
     bool m_playerLibraryReady = false;
     std::string m_cloudPlayerNamePolicy = "none";
+    bool m_cloudLibraryAdmin = false;
+    bool m_cloudLibrarySubmitReview = false;
     bool m_playerNamePolicyReady = true;
     bool m_playerNamePolicyAttemptedThisRun = false;
     bool m_playerLibraryExitPending = false;

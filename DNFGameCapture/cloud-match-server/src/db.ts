@@ -205,6 +205,34 @@ function initializeSchema(db: Database.Database): void {
         submissions_json TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS player_library_rejected_additions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL CHECK (kind IN ('game_id', 'alias', 'player')),
+        entity_id TEXT,
+        target_name TEXT NOT NULL,
+        target_name_norm TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT '',
+        value_norm TEXT NOT NULL DEFAULT '',
+        client_delete INTEGER NOT NULL DEFAULT 0 CHECK (client_delete IN (0, 1)),
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER,
+        revoked_at INTEGER,
+        CHECK (expires_at IS NULL OR expires_at > created_at)
+      );
+      CREATE INDEX IF NOT EXISTS idx_rejected_additions_active
+        ON player_library_rejected_additions(revoked_at, expires_at);
+
+      CREATE TABLE IF NOT EXISTS player_library_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        source TEXT NOT NULL DEFAULT 'admin',
+        entities_json TEXT NOT NULL,
+        redirects_json TEXT NOT NULL DEFAULT '[]'
+      );
+      CREATE INDEX IF NOT EXISTS idx_player_library_snapshots_created
+        ON player_library_snapshots(id DESC);
+
       CREATE TABLE IF NOT EXISTS broadcaster_policies (
         device_id TEXT PRIMARY KEY,
         ocr_disabled_until INTEGER,
@@ -270,10 +298,23 @@ function initializeSchema(db: Database.Database): void {
       if (!auditColumns.some(column => column.name === name)) db.exec(`ALTER TABLE player_library_merge_audit ADD COLUMN ${name} ${definition}`);
     }
 
+    const submissionColumns = db.pragma('table_info(player_library_submissions)') as Array<{ name: string }>;
+    for (const [name, definition] of [
+      ['delete_requests_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['review_note', "TEXT NOT NULL DEFAULT ''"],
+      ['client_visible', 'INTEGER NOT NULL DEFAULT 0'],
+    ]) {
+      if (!submissionColumns.some(column => column.name === name)) {
+        db.exec(`ALTER TABLE player_library_submissions ADD COLUMN ${name} ${definition}`);
+      }
+    }
+
     const licenseColumns = db.pragma('table_info(licenses)') as Array<{ name: string }>;
     for (const [name, definition] of [
       ['activation_mode', "TEXT NOT NULL DEFAULT 'fixed' CHECK(activation_mode IN ('fixed','first_use'))"],
       ['player_name_policy', "TEXT NOT NULL DEFAULT 'remove_power_prefixes' CHECK(player_name_policy IN ('none','remove_power_prefixes','merge_power_prefixes'))"],
+      ['library_admin', 'INTEGER NOT NULL DEFAULT 0 CHECK(library_admin IN (0,1))'],
+      ['library_submit_review', 'INTEGER NOT NULL DEFAULT 0 CHECK(library_submit_review IN (0,1))'],
       ['duration_seconds', 'INTEGER CHECK(duration_seconds IS NULL OR duration_seconds>0)'],
       ['activated_at', 'INTEGER'], ['key_ciphertext', 'TEXT'], ['revision', 'INTEGER NOT NULL DEFAULT 0'],
     ]) {

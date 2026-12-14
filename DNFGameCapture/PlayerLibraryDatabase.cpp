@@ -210,6 +210,15 @@ std::vector<std::wstring> ReadStrings(const json& value, bool names = false) {
 }
 json Strings(const std::vector<std::wstring>& values) { auto result = json::array(); for (const auto& v : values) result.push_back(ToUtf8(v)); return result; }
 template<class T> void AddUnique(std::vector<T>& values, const T& value) { if (std::find(values.begin(), values.end(), value) == values.end()) values.push_back(value); }
+std::wstring FoldCaseKey(const std::wstring& value) {
+    auto key = CanonicalKey(value, IdentifierKind::Game);
+    if (key.empty()) return key;
+    const int n = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, key.data(), static_cast<int>(key.size()), nullptr, 0, nullptr, nullptr, 0);
+    if (n <= 0) return key;
+    std::wstring lowered(static_cast<std::size_t>(n), L'\0');
+    LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, key.data(), static_cast<int>(key.size()), lowered.data(), n, nullptr, nullptr, 0);
+    return lowered;
+}
 std::set<std::wstring> Keys(const std::vector<std::wstring>& ids) { std::set<std::wstring> keys; for (const auto& id : ids) keys.insert(CanonicalKey(id, IdentifierKind::Game)); return keys; }
 std::optional<std::wstring> PowerPrefixCleanName(const std::wstring& name) {
     std::size_t digits = 0;
@@ -952,6 +961,37 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
         }
     }
     const auto canonicalCloud = [&](const std::string& id) { const auto it = redirects.find(id); return it == redirects.end() ? id : it->second; };
+    const bool authoritativeCloud = !legacy && body->is_object() && body->value("authoritativeCloud", false);
+    struct CloudDeletedAddition {
+        std::string kind;
+        std::optional<std::string> cloudId;
+        std::wstring targetNameKey;
+        std::wstring valueKey;
+    };
+    std::vector<CloudDeletedAddition> deletedAdditions;
+    if (!legacy && body->is_object() && body->contains("deletedAdditions") && (*body)["deletedAdditions"].is_array()) {
+        for (const auto& item : (*body)["deletedAdditions"]) {
+            if (deletedAdditions.size() >= 2000) break;
+            if (!item.is_object()) continue;
+            const auto kind = item.value("kind", std::string());
+            if (kind != "game_id" && kind != "alias" && kind != "player") continue;
+            const auto targetName = Trim(FromUtf8(item.value("targetName", std::string())));
+            if (targetName.empty()) continue;
+            CloudDeletedAddition rule;
+            rule.kind = kind;
+            rule.targetNameKey = FoldCaseKey(targetName);
+            if (item.contains("entityId") && item["entityId"].is_string()) {
+                const auto id = item["entityId"].get<std::string>();
+                if (ValidCloudId(id)) rule.cloudId = canonicalCloud(id);
+            }
+            if (kind != "player") {
+                const auto val = Trim(FromUtf8(item.value("value", std::string())));
+                if (val.empty()) continue;
+                rule.valueKey = FoldCaseKey(val);
+            }
+            deletedAdditions.push_back(std::move(rule));
+        }
+    }
     Transaction tx(p.db); auto old = p.Load(); Snapshot s = *old; p.PrepareIntern(s); EntityId next = p.NextEntity();
     json remoteRevisions = json::object();
     if (remoteRevision) {
@@ -964,6 +1004,249 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
         }
     }
     std::unordered_map<std::wstring, std::size_t> byName;
+    std::vector<const Incoming*> deferredCloudIds;
+    if (authoritativeCloud) {
+        // Mode B: Cloud public library is authoritative (edits/renames/deletions propagate cleanly),
+        // while local-only players and post-sync local temporary game IDs are preserved on this machine.
+        struct PrevCloudEntry {
+            std::set<std::wstring> nameKeys;
+            std::set<std::wstring> gameKeys;
+        };
+        std::map<std::string, PrevCloudEntry> prevMirror;
+        bool hasPrevMirror = false;
+        const auto savedMirrorText = p.Meta("cloud_mirror_state");
+        if (!savedMirrorText.empty()) {
+            const auto parsedMirror = json::parse(savedMirrorText, nullptr, false);
+            if (parsedMirror.is_object() && parsedMirror.contains("entities") && parsedMirror["entities"].is_object()) {
+                hasPrevMirror = true;
+                for (const auto& [cid, entryVal] : parsedMirror["entities"].items()) {
+                    if (!entryVal.is_object()) continue;
+                    const auto canonId = canonicalCloud(cid);
+                    auto& dst = prevMirror[canonId];
+                    if (entryVal.contains("names") && entryVal["names"].is_array()) {
+                        for (const auto& v : entryVal["names"]) if (v.is_string()) dst.nameKeys.insert(FoldCaseKey(FromUtf8(v.get<std::string>())));
+                    }
+                    if (entryVal.contains("gameIds") && entryVal["gameIds"].is_array()) {
+                        for (const auto& v : entryVal["gameIds"]) if (v.is_string()) dst.gameKeys.insert(FoldCaseKey(FromUtf8(v.get<std::string>())));
+                    }
+                }
+            }
+        }
+
+        std::map<std::string, const Incoming*> incomingByCloud;
+        std::map<std::wstring, std::string> incomingNameToCloud;
+        std::set<std::wstring> incomingAllNameKeys;
+        std::set<std::wstring> incomingAllGameKeys;
+        for (const auto& item : incoming) {
+            if (!item.cloud) continue;
+            incomingByCloud[*item.cloud] = &item;
+            for (const auto& n : item.names) {
+                const auto nk = FoldCaseKey(n);
+                incomingAllNameKeys.insert(nk);
+                incomingNameToCloud[nk] = *item.cloud;
+            }
+            for (const auto& g : item.game) incomingAllGameKeys.insert(FoldCaseKey(g));
+        }
+
+        std::unordered_map<IdentifierId, std::wstring> oldIdToFoldKey;
+        for (const auto& ident : s.identifiers) oldIdToFoldKey.emplace(ident.identifierId, FoldCaseKey(ident.displayText));
+
+        // Collect genuine local-only additions per live cloud entity before replacing cloud state.
+        std::map<std::string, std::vector<IdentifierId>> extraGamesByCloud;
+        std::map<std::string, std::vector<std::wstring>> extraNamesByCloud;
+        std::vector<PlayerEntity> preservedLocalOnly;
+        std::set<std::wstring> removedNames;
+
+        for (auto& e : s.entities) {
+            if (e.names.empty()) continue;
+            std::optional<std::string> targetCloud;
+            if (e.cloudId) {
+                const auto canon = canonicalCloud(*e.cloudId);
+                if (incomingByCloud.count(canon)) targetCloud = canon;
+            }
+            if (!targetCloud) {
+                std::set<std::string> nameClouds;
+                for (const auto& n : e.names) {
+                    const auto it = incomingNameToCloud.find(FoldCaseKey(n));
+                    if (it != incomingNameToCloud.end()) nameClouds.insert(it->second);
+                }
+                if (nameClouds.size() == 1) targetCloud = *nameClouds.begin();
+            }
+
+            if (targetCloud) {
+                // Matched to a live cloud entity: preserve only post-sync local additions (when hasPrevMirror).
+                // On first authoritative sync (!hasPrevMirror), self-heal dirty cloud entities cleanly to cloud state.
+                if (hasPrevMirror) {
+                    const auto prevIt = prevMirror.find(*targetCloud);
+                    const auto* prevEntry = prevIt != prevMirror.end() ? &prevIt->second : nullptr;
+                    for (auto gid : e.gameIds) {
+                        const auto kit = oldIdToFoldKey.find(gid);
+                        if (kit == oldIdToFoldKey.end()) continue;
+                        if (incomingAllGameKeys.count(kit->second)) continue;
+                        if (prevEntry && prevEntry->gameKeys.count(kit->second)) continue;
+                        AddUnique(extraGamesByCloud[*targetCloud], gid);
+                    }
+                    for (const auto& n : e.names) {
+                        const auto nk = FoldCaseKey(n);
+                        if (incomingAllNameKeys.count(nk)) continue;
+                        if (prevEntry && prevEntry->nameKeys.count(nk)) {
+                            removedNames.insert(n);
+                            continue;
+                        }
+                        extraNamesByCloud[*targetCloud].push_back(n);
+                    }
+                } else {
+                    for (const auto& n : e.names) {
+                        if (!incomingAllNameKeys.count(FoldCaseKey(n))) removedNames.insert(n);
+                    }
+                }
+            } else if (e.cloudId) {
+                // Cloud entity was DELETED by admin on cloud.
+                const auto canon = canonicalCloud(*e.cloudId);
+                if (!hasPrevMirror) {
+                    for (const auto& n : e.names) removedNames.insert(n);
+                    continue;
+                }
+                const auto prevIt = prevMirror.find(canon);
+                const auto* prevEntry = prevIt != prevMirror.end() ? &prevIt->second : nullptr;
+                std::vector<IdentifierId> keptLocalGames;
+                for (auto gid : e.gameIds) {
+                    const auto kit = oldIdToFoldKey.find(gid);
+                    if (kit == oldIdToFoldKey.end()) continue;
+                    if (incomingAllGameKeys.count(kit->second)) continue;
+                    if (prevEntry && prevEntry->gameKeys.count(kit->second)) continue;
+                    AddUnique(keptLocalGames, gid);
+                }
+                if (keptLocalGames.empty()) {
+                    for (const auto& n : e.names) removedNames.insert(n);
+                    continue;
+                }
+                // Keep as detached local-only entity with only its genuine local-only game IDs.
+                std::vector<std::wstring> keptNames;
+                for (const auto& n : e.names) {
+                    if (!incomingAllNameKeys.count(FoldCaseKey(n))) keptNames.push_back(n);
+                    else removedNames.insert(n);
+                }
+                if (keptNames.empty()) continue;
+                PlayerEntity localCopy;
+                localCopy.entityId = e.entityId;
+                localCopy.cloudId.reset();
+                localCopy.names = std::move(keptNames);
+                localCopy.gameIds = std::move(keptLocalGames);
+                preservedLocalOnly.push_back(std::move(localCopy));
+            } else {
+                // Pure local-only temporary player: preserve, stripping any names/gameIds now owned by cloud.
+                std::vector<std::wstring> keptNames;
+                for (const auto& n : e.names) {
+                    if (!incomingAllNameKeys.count(FoldCaseKey(n))) keptNames.push_back(n);
+                    else removedNames.insert(n);
+                }
+                if (keptNames.empty()) continue;
+                std::vector<IdentifierId> keptGames;
+                for (auto gid : e.gameIds) {
+                    const auto kit = oldIdToFoldKey.find(gid);
+                    if (kit != oldIdToFoldKey.end() && incomingAllGameKeys.count(kit->second)) continue;
+                    AddUnique(keptGames, gid);
+                }
+                PlayerEntity localCopy;
+                localCopy.entityId = e.entityId;
+                localCopy.cloudId.reset();
+                localCopy.names = std::move(keptNames);
+                localCopy.gameIds = std::move(keptGames);
+                preservedLocalOnly.push_back(std::move(localCopy));
+            }
+        }
+
+        // Preserve stable local entityIds where possible for existing cloud entities.
+        std::map<std::string, EntityId> existingLocalIdByCloud;
+        std::set<EntityId> usedLocalIds;
+        for (const auto& e : s.entities) {
+            if (e.cloudId) {
+                const auto canon = canonicalCloud(*e.cloudId);
+                if (incomingByCloud.count(canon) && !existingLocalIdByCloud.count(canon)) {
+                    existingLocalIdByCloud[canon] = e.entityId;
+                }
+            }
+        }
+        std::vector<PlayerEntity> rebuilt;
+        std::set<std::wstring> usedNameKeys;
+        for (const auto& item : incoming) {
+            if (!item.cloud) continue;
+            PlayerEntity e;
+            const auto idIt = existingLocalIdByCloud.find(*item.cloud);
+            if (idIt != existingLocalIdByCloud.end() && usedLocalIds.insert(idIt->second).second) {
+                e.entityId = idIt->second;
+            } else {
+                while (usedLocalIds.count(next)) ++next;
+                e.entityId = next++;
+                usedLocalIds.insert(e.entityId);
+            }
+            e.cloudId = item.cloud;
+            e.names = item.names;
+            for (const auto& n : e.names) usedNameKeys.insert(FoldCaseKey(n));
+            for (const auto& extraName : extraNamesByCloud[*item.cloud]) {
+                if (usedNameKeys.insert(FoldCaseKey(extraName)).second) e.names.push_back(extraName);
+            }
+            e.gameIds = p.InternIds(s, item.game, IdentifierKind::Game);
+            for (auto extraGid : extraGamesByCloud[*item.cloud]) AddUnique(e.gameIds, extraGid);
+            rebuilt.push_back(std::move(e));
+        }
+        for (auto& localOnly : preservedLocalOnly) {
+            std::vector<std::wstring> finalNames;
+            for (const auto& n : localOnly.names) {
+                if (usedNameKeys.insert(FoldCaseKey(n)).second) finalNames.push_back(n);
+            }
+            if (finalNames.empty()) continue;
+            localOnly.names = std::move(finalNames);
+            if (!usedLocalIds.insert(localOnly.entityId).second) {
+                while (usedLocalIds.count(next)) ++next;
+                localOnly.entityId = next++;
+                usedLocalIds.insert(localOnly.entityId);
+            }
+            rebuilt.push_back(std::move(localOnly));
+        }
+        Require(usedNameKeys.size() <= MaxNames, "Library name limit exceeded");
+        s.entities = std::move(rebuilt);
+        outcome.acceptedEntities = incoming.size();
+
+        // Save authoritative cloud baseline for next Mode B diff.
+        json nextMirrorEntities = json::object();
+        for (const auto& item : incoming) {
+            if (!item.cloud) continue;
+            nextMirrorEntities[*item.cloud] = {
+                {"names", Strings(item.names)},
+                {"gameIds", Strings(item.game)}
+            };
+        }
+        p.SetMeta("cloud_mirror_state", json({{"entities", std::move(nextMirrorEntities)}}).dump());
+
+        if (!removedNames.empty()) {
+            if (s.identityMetadata.contains("groups")) {
+                auto groups = json::array();
+                for (auto group : s.identityMetadata["groups"]) {
+                    auto names = ReadStrings(group["names"], true);
+                    names.erase(std::remove_if(names.begin(), names.end(), [&](const auto& name) {
+                        return removedNames.count(name) != 0;
+                    }), names.end());
+                    for (const auto* field : {"beforeMerge", "beforeEntities"}) if (group.contains(field))
+                        for (const auto& name : removedNames) group[field].erase(ToUtf8(name));
+                    if (names.size() >= 2) { group["names"] = Strings(names); groups.push_back(std::move(group)); }
+                }
+                s.identityMetadata["groups"] = std::move(groups);
+            }
+            if (s.identityMetadata.contains("autoSplitNameSets")) {
+                auto sets = json::array();
+                for (auto names : s.identityMetadata["autoSplitNameSets"]) {
+                    auto values = ReadStrings(names, true);
+                    values.erase(std::remove_if(values.begin(), values.end(), [&](const auto& name) {
+                        return removedNames.count(name) != 0;
+                    }), values.end());
+                    if (values.size() >= 2) sets.push_back(Strings(values));
+                }
+                s.identityMetadata["autoSplitNameSets"] = std::move(sets);
+            }
+        }
+    } else {
     std::unordered_map<std::string, std::set<std::size_t>> byCloud;
     std::set<std::string> liveCloudIds;
     for (std::size_t i = 0; i < s.entities.size(); ++i) {
@@ -1025,7 +1308,6 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
         incoming = std::move(accepted);
     }
     outcome.acceptedEntities = incoming.size();
-    std::vector<const Incoming*> deferredCloudIds;
     for (const auto& item : incoming) {
         const auto matched = matches(item);
         const auto game = p.InternIds(s, item.game, IdentifierKind::Game);
@@ -1052,12 +1334,103 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
         }
     }
     Require(byName.size() <= MaxNames, "Library name limit exceeded");
+    } // end else (!authoritativeCloud)
+    if (!deletedAdditions.empty()) {
+        std::set<std::string> liveIncomingClouds;
+        std::map<std::string, std::set<std::wstring>> publicGameKeysByCloud;
+        std::map<std::string, std::set<std::wstring>> publicNameKeysByCloud;
+        std::set<std::wstring> publicAllNameKeys;
+        for (const auto& item : incoming) {
+            for (const auto& n : item.names) publicAllNameKeys.insert(FoldCaseKey(n));
+            if (!item.cloud) continue;
+            liveIncomingClouds.insert(*item.cloud);
+            auto& gSet = publicGameKeysByCloud[*item.cloud];
+            for (const auto& g : item.game) gSet.insert(FoldCaseKey(g));
+            auto& nSet = publicNameKeysByCloud[*item.cloud];
+            for (const auto& n : item.names) nSet.insert(FoldCaseKey(n));
+        }
+        std::unordered_map<IdentifierId, std::wstring> idToCanonKey;
+        for (const auto& ident : s.identifiers) idToCanonKey.emplace(ident.identifierId, FoldCaseKey(ident.displayText));
+        std::set<std::wstring> removedNames;
+        for (const auto& rule : deletedAdditions) {
+            for (auto& e : s.entities) {
+                if (e.names.empty()) continue;
+                const std::optional<std::string> eCloud = e.cloudId ? std::optional<std::string>(canonicalCloud(*e.cloudId)) : std::nullopt;
+                bool matchedEntity = rule.cloudId && eCloud && *eCloud == *rule.cloudId;
+                if (!matchedEntity) {
+                    for (const auto& n : e.names) {
+                        if (FoldCaseKey(n) == rule.targetNameKey) { matchedEntity = true; break; }
+                    }
+                }
+                if (!matchedEntity) continue;
+                if (rule.kind == "game_id") {
+                    if (eCloud && publicGameKeysByCloud.count(*eCloud) && publicGameKeysByCloud.at(*eCloud).count(rule.valueKey)) continue;
+                    e.gameIds.erase(std::remove_if(e.gameIds.begin(), e.gameIds.end(), [&](IdentifierId id) {
+                        const auto it = idToCanonKey.find(id);
+                        return it != idToCanonKey.end() && it->second == rule.valueKey;
+                    }), e.gameIds.end());
+                } else if (rule.kind == "alias") {
+                    if (e.names.size() <= 1) continue;
+                    std::vector<std::wstring> kept;
+                    for (const auto& n : e.names) {
+                        const auto nKey = FoldCaseKey(n);
+                        const bool protectedByPublic = eCloud && publicNameKeysByCloud.count(*eCloud) && publicNameKeysByCloud.at(*eCloud).count(nKey);
+                        if (nKey == rule.valueKey && !protectedByPublic && (kept.size() + 1 < e.names.size() || !kept.empty())) {
+                            removedNames.insert(n);
+                        } else {
+                            kept.push_back(n);
+                        }
+                    }
+                    if (!kept.empty() && kept.size() < e.names.size()) e.names = std::move(kept);
+                } else if (rule.kind == "player") {
+                    if (eCloud && liveIncomingClouds.count(*eCloud)) continue;
+                    const bool anyPublicName = std::any_of(e.names.begin(), e.names.end(), [&](const auto& n) {
+                        return publicAllNameKeys.count(FoldCaseKey(n)) != 0;
+                    });
+                    if (anyPublicName) continue;
+                    for (const auto& n : e.names) removedNames.insert(n);
+                    e.names.clear();
+                }
+            }
+        }
+        s.entities.erase(std::remove_if(s.entities.begin(), s.entities.end(), [](const auto& e) {
+            return e.names.empty();
+        }), s.entities.end());
+        if (!removedNames.empty()) {
+            if (s.identityMetadata.contains("groups")) {
+                auto groups = json::array();
+                for (auto group : s.identityMetadata["groups"]) {
+                    auto names = ReadStrings(group["names"], true);
+                    names.erase(std::remove_if(names.begin(), names.end(), [&](const auto& name) {
+                        return removedNames.count(name) != 0;
+                    }), names.end());
+                    for (const auto* field : {"beforeMerge", "beforeEntities"}) if (group.contains(field))
+                        for (const auto& name : removedNames) group[field].erase(ToUtf8(name));
+                    if (names.size() >= 2) { group["names"] = Strings(names); groups.push_back(std::move(group)); }
+                }
+                s.identityMetadata["groups"] = std::move(groups);
+            }
+            if (s.identityMetadata.contains("autoSplitNameSets")) {
+                auto sets = json::array();
+                for (auto names : s.identityMetadata["autoSplitNameSets"]) {
+                    auto values = ReadStrings(names, true);
+                    values.erase(std::remove_if(values.begin(), values.end(), [&](const auto& name) {
+                        return removedNames.count(name) != 0;
+                    }), values.end());
+                    if (values.size() >= 2) sets.push_back(Strings(values));
+                }
+                s.identityMetadata["autoSplitNameSets"] = std::move(sets);
+            }
+        }
+    }
     // A wholly rejected pull must not run unrelated local identity normalization.
-    if (!incoming.empty() || outcome.skipped.empty()) {
+    if (!authoritativeCloud && (!incoming.empty() || outcome.skipped.empty())) {
         SynchronizeManagedMembers(s);
         p.CoalesceAutomatic(s);
+    } else if (authoritativeCloud) {
+        SynchronizeManagedMembers(s);
     }
-    if (!deferredCloudIds.empty() && s.identityMetadata.contains("groups")) {
+    if (!authoritativeCloud && !deferredCloudIds.empty() && s.identityMetadata.contains("groups")) {
         byName.clear();
         for (std::size_t i = 0; i < s.entities.size(); ++i) for (const auto& name : s.entities[i].names) byName.emplace(name, i);
         std::unordered_map<std::wstring, std::size_t> groupByName;
@@ -1322,6 +1695,7 @@ SnapshotPtr PlayerLibraryDatabase::ResetLocal(const json& command) {
         Sql(p.db, "DELETE FROM entity_identifiers; DELETE FROM player_names; DELETE FROM identifier_spellings; DELETE FROM identifiers; DELETE FROM player_entities;");
         Sql(p.db, "DELETE FROM library_meta WHERE key GLOB 'migration_*';");
         p.SetMeta("remote_revisions", "{}");
+        p.SetMeta("cloud_mirror_state", "");
         Snapshot empty; empty.revision = old->revision;
         empty.identityMetadata = {{"localResetBackup", ToUtf8(folder.wstring())},
             {"autoGroupPolicyVersion", dnf::identity::AUTO_GROUP_POLICY_VERSION}};
@@ -1510,11 +1884,34 @@ SnapshotPtr PlayerLibraryDatabase::ExecuteIdentity(const json& command) {
         addSplitException(names);
     };
 
+    const auto checkDuplicateGameIds = [&](EntityId targetEntityId,
+        const std::vector<std::wstring>& candidateValues,
+        const std::set<std::wstring>& alreadyOwnedKeys) {
+        std::unordered_map<IdentifierId, std::wstring> idCanon;
+        for (const auto& ident : s.identifiers) idCanon.emplace(ident.identifierId, FoldCaseKey(ident.displayText));
+        for (const auto& rawVal : candidateValues) {
+            const auto normKey = FoldCaseKey(rawVal);
+            if (alreadyOwnedKeys.count(normKey)) continue;
+            for (const auto& other : s.entities) {
+                if (other.entityId == targetEntityId || other.names.empty()) continue;
+                for (const auto otherId : other.gameIds) {
+                    const auto it = idCanon.find(otherId);
+                    if (it != idCanon.end() && it->second == normKey) {
+                        throw std::runtime_error(
+                            "游戏ID「" + ToUtf8(rawVal) + "」已属于选手「" +
+                            ToUtf8(other.names.front()) + "」，不同选手不能拥有相同的游戏ID");
+                    }
+                }
+            }
+        }
+    };
+
     if (action == "create_player") {
         const auto name = field("name"); ValidateText(name, true);
         Require(!old->FindName(name), "Player name already exists");
         Require(command.contains("ids") && command["ids"].is_array(), "Player creation requires ids array");
         const auto game = ReadStrings(command["ids"]);
+        checkDuplicateGameIds(-1, game, {});
         PlayerEntity created; created.entityId = next++; created.names = {name};
         created.gameIds = p.InternIds(s, game, IdentifierKind::Game);
         s.entities.push_back(std::move(created));
@@ -1567,6 +1964,10 @@ SnapshotPtr PlayerLibraryDatabase::ExecuteIdentity(const json& command) {
             if (value && value->canonicalKey == key) { oldId = id; break; }
         }
         Require(oldId != 0, "Game ID no longer exists in the target identity");
+        const auto newKey = CanonicalKey(replacement, IdentifierKind::Game);
+        if (newKey != key) {
+            checkDuplicateGameIds(target, {replacement}, {});
+        }
         const auto newId = p.Intern(s, replacement, IdentifierKind::Game);
         std::vector<IdentifierId> renamed;
         for (auto id : entity(target).gameIds) AddUnique(renamed, id == oldId ? newId : id);
@@ -1599,6 +2000,11 @@ SnapshotPtr PlayerLibraryDatabase::ExecuteIdentity(const json& command) {
         EntityId target;
         if (!groupId.empty()) { auto names = groupNames(); target = merge(names); }
         else target = nameEntity(field("name"));
+        std::set<std::wstring> ownedKeys;
+        for (const auto existingId : entity(target).gameIds) {
+            if (const auto* ident = old->FindIdentifier(existingId)) ownedKeys.insert(FoldCaseKey(ident->displayText));
+        }
+        checkDuplicateGameIds(target, values, ownedKeys);
         auto refs = p.InternIds(s, values, kind);
         entity(target).gameIds = std::move(refs);
     } else if (action == "unmerge") {

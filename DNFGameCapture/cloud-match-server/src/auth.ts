@@ -7,6 +7,8 @@ export interface LicenseRecord {
   disabledAt: number | null;
   boundDeviceId: string | null;
   playerNamePolicy: 'none' | 'remove_power_prefixes' | 'merge_power_prefixes';
+  libraryAdmin?: boolean;
+  librarySubmitReview?: boolean;
 }
 
 export type LicenseFailureCode = 'expired' | 'disabled' | 'invalid_time';

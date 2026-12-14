@@ -89,7 +89,232 @@ let pendingAliasPopoverName = '';
 let pendingAliasPopoverInput = null;
 let activeAliasPopoverInput = null;
 let ignoreNextDocumentClickUntil = 0;
-const WEB_LAYOUT_VERSION = '20261214-6.1.0-1';
+const WEB_LAYOUT_VERSION = '20261214-6.1.1-10';
+
+const PENDING_DELETE_GAME_IDS_STORAGE_KEY = 'dnf_pending_delete_game_ids_v1';
+let pendingDeleteGameIdRequests = [];
+const myLibrarySubmissionsState = {
+    loaded: false,
+    loading: false,
+    error: '',
+    submissions: [],
+};
+
+function loadPendingDeleteRequests() {
+    try {
+        const raw = localStorage.getItem(PENDING_DELETE_GAME_IDS_STORAGE_KEY);
+        if (!raw) { pendingDeleteGameIdRequests = []; return; }
+        const parsed = JSON.parse(raw);
+        pendingDeleteGameIdRequests = Array.isArray(parsed)
+            ? parsed.filter(item => item && typeof item.playerName === 'string' && typeof item.gameId === 'string' && item.playerName.trim() && item.gameId.trim())
+            : [];
+    } catch (_) {
+        pendingDeleteGameIdRequests = [];
+    }
+}
+function savePendingDeleteRequests() {
+    try {
+        localStorage.setItem(PENDING_DELETE_GAME_IDS_STORAGE_KEY, JSON.stringify(pendingDeleteGameIdRequests));
+    } catch (_) {}
+}
+function recordPendingGameIdDelete(playerName, gameId, entityId = '') {
+    const cleanName = String(playerName || '').trim();
+    const cleanId = String(gameId || '').trim();
+    if (!cleanName || !cleanId) return;
+    const normName = cleanName.toLowerCase();
+    const normId = cleanId.toLowerCase();
+    if (!pendingDeleteGameIdRequests.some(item => item.playerName.toLowerCase() === normName && item.gameId.toLowerCase() === normId)) {
+        const entry = { playerName: cleanName, gameId: cleanId };
+        if (entityId && typeof entityId === 'string' && entityId.trim()) entry.entityId = entityId.trim();
+        pendingDeleteGameIdRequests.push(entry);
+        savePendingDeleteRequests();
+    }
+    if (document.getElementById('submission-history-overlay')?.dataset.open === 'true') {
+        renderSubmissionHistoryModal();
+    }
+}
+function cancelPendingGameIdDelete(playerName, gameId) {
+    const cleanId = String(gameId || '').trim().toLowerCase();
+    if (!cleanId) return;
+    const cleanName = String(playerName || '').trim().toLowerCase();
+    const before = pendingDeleteGameIdRequests.length;
+    pendingDeleteGameIdRequests = pendingDeleteGameIdRequests.filter(item => {
+        if (item.gameId.toLowerCase() !== cleanId) return true;
+        if (cleanName && item.playerName.toLowerCase() !== cleanName) return true;
+        return false;
+    });
+    if (pendingDeleteGameIdRequests.length !== before) {
+        savePendingDeleteRequests();
+        if (document.getElementById('submission-history-overlay')?.dataset.open === 'true') {
+            renderSubmissionHistoryModal();
+        }
+    }
+}
+function clearPendingDeleteRequests() {
+    if (!pendingDeleteGameIdRequests.length) return;
+    pendingDeleteGameIdRequests = [];
+    savePendingDeleteRequests();
+    if (document.getElementById('submission-history-overlay')?.dataset.open === 'true') {
+        renderSubmissionHistoryModal();
+    }
+}
+loadPendingDeleteRequests();
+
+function requestMyLibrarySubmissions(silent = false) {
+    if (!window.chrome?.webview) return;
+    myLibrarySubmissionsState.loading = true;
+    if (!silent) {
+        myLibrarySubmissionsState.error = '';
+        if (document.getElementById('submission-history-overlay')?.dataset.open === 'true') {
+            renderSubmissionHistoryModal();
+        }
+    }
+    window.chrome.webview.postMessage({ action: 'cmd_fetch_my_library_submissions' });
+}
+
+function updateSubmissionHistoryButtonBadge() {
+    const btn = document.getElementById('btn-submission-history');
+    if (!btn) return;
+    const canPush = aliasDbAutoSyncState?.libraryAdmin === true || aliasDbAutoSyncState?.librarySubmitReview === true;
+    btn.hidden = !canPush;
+    const pendingCount = (myLibrarySubmissionsState.submissions || []).filter(s => s.status === 'pending').length;
+    const localDelCount = pendingDeleteGameIdRequests.length;
+    if (pendingCount > 0) {
+        btn.textContent = `📋 我的提交记录（${pendingCount} 待审）`;
+    } else if (localDelCount > 0 && !aliasDbAutoSyncState?.libraryAdmin) {
+        btn.textContent = `📋 我的提交记录（${localDelCount} 待删）`;
+    } else {
+        btn.textContent = '📋 我的提交记录';
+    }
+}
+
+function formatSubmissionTime(unixSec) {
+    if (!unixSec || !Number.isFinite(Number(unixSec))) return '-';
+    return new Date(Number(unixSec) * 1000).toLocaleString('zh-CN', { hour12: false });
+}
+
+function ensureSubmissionHistoryModal() {
+    let overlay = document.getElementById('submission-history-overlay');
+    if (overlay) return overlay;
+    overlay = document.createElement('div');
+    overlay.id = 'submission-history-overlay';
+    overlay.className = 'submission-history-overlay';
+    overlay.style.cssText = [
+        'position:fixed', 'inset:0', 'z-index:2147483000', 'display:none',
+        'align-items:center', 'justify-content:center',
+        'background:rgba(8,12,20,0.62)', 'backdrop-filter:blur(4px)', 'padding:18px',
+    ].join(';');
+    overlay.innerHTML = `
+        <div class="submission-history-dialog" role="dialog" aria-modal="true" aria-label="云端提交审核记录" style="width:min(680px,96vw);max-height:82vh;display:flex;flex-direction:column;background:#161b26;color:#e6edf3;border:1px solid rgba(255,255,255,0.12);border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,0.48);overflow:hidden;font-family:inherit;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.03);">
+                <div>
+                    <div style="font-size:15px;font-weight:700;">📋 云端提交审核记录</div>
+                    <div id="submission-history-subtitle" style="font-size:12px;color:#94a3b8;margin-top:2px;">展示本机最近 25 次云端投稿与管理员审核结果</div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <button type="button" id="btn-submission-history-refresh" style="padding:6px 12px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);color:#e6edf3;font-size:12px;cursor:pointer;">🔄 刷新</button>
+                    <button type="button" id="btn-submission-history-close" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:transparent;color:#cbd5e1;font-size:14px;cursor:pointer;">✕</button>
+                </div>
+            </div>
+            <div id="submission-history-body" style="padding:14px 18px;overflow:auto;flex:1;display:flex;flex-direction:column;gap:10px;"></div>
+        </div>`;
+    overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) closeSubmissionHistoryModal();
+    });
+    document.body.appendChild(overlay);
+    overlay.querySelector('#btn-submission-history-close')?.addEventListener('click', closeSubmissionHistoryModal);
+    overlay.querySelector('#btn-submission-history-refresh')?.addEventListener('click', () => requestMyLibrarySubmissions(false));
+    return overlay;
+}
+
+function closeSubmissionHistoryModal() {
+    const overlay = document.getElementById('submission-history-overlay');
+    if (!overlay) return;
+    overlay.style.display = 'none';
+    overlay.dataset.open = 'false';
+}
+
+function openSubmissionHistoryModal() {
+    const overlay = ensureSubmissionHistoryModal();
+    overlay.style.display = 'flex';
+    overlay.dataset.open = 'true';
+    renderSubmissionHistoryModal();
+    requestMyLibrarySubmissions(false);
+}
+
+function renderSubmissionHistoryModal() {
+    const overlay = ensureSubmissionHistoryModal();
+    const body = overlay.querySelector('#submission-history-body');
+    if (!body) return;
+    const parts = [];
+
+    if (pendingDeleteGameIdRequests.length && !aliasDbAutoSyncState?.libraryAdmin) {
+        const itemsHtml = pendingDeleteGameIdRequests
+            .map(req => `<span style="display:inline-block;padding:2px 8px;margin:2px 4px 2px 0;border-radius:6px;background:rgba(248,113,113,0.16);color:#fecaca;font-size:12px;">${escapeHtml(req.playerName)} → ${escapeHtml(req.gameId)}</span>`)
+            .join('');
+        parts.push(`
+            <div style="padding:10px 12px;border-radius:10px;border:1px solid rgba(251,191,36,0.35);background:rgba(251,191,36,0.08);">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+                    <span style="font-size:12px;font-weight:700;color:#fde68a;">⏳ 本机待提交的游戏ID删除申请（${pendingDeleteGameIdRequests.length} 条）</span>
+                    <button type="button" id="btn-clear-pending-deletes" style="padding:3px 8px;border-radius:6px;border:1px solid rgba(251,191,36,0.4);background:transparent;color:#fde68a;font-size:11px;cursor:pointer;">清空待删清单</button>
+                </div>
+                <div>${itemsHtml}</div>
+                <div style="font-size:11px;color:#cbd5e1;margin-top:6px;">点击「更多 → 提交云端审核」时，会一并提交给管理员审核删除。</div>
+            </div>`);
+    }
+
+    if (myLibrarySubmissionsState.loading && !myLibrarySubmissionsState.loaded) {
+        parts.push('<div style="padding:28px;text-align:center;color:#94a3b8;font-size:13px;">正在从服务器拉取提交审核记录...</div>');
+    } else if (myLibrarySubmissionsState.error) {
+        parts.push(`<div style="padding:14px;border-radius:10px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);color:#fecaca;font-size:13px;">${escapeHtml(myLibrarySubmissionsState.error)}</div>`);
+    } else if (!myLibrarySubmissionsState.submissions.length) {
+        parts.push('<div style="padding:28px;text-align:center;color:#94a3b8;font-size:13px;">暂无云端提交审核记录。提交后可在此实时查看每条投稿的审核状态（待审核 / 已通过 / 已驳回）。</div>');
+    } else {
+        for (const sub of myLibrarySubmissionsState.submissions) {
+            const badgeStyle = sub.status === 'approved'
+                ? 'background:rgba(34,197,94,0.18);color:#86efac;border:1px solid rgba(34,197,94,0.35);'
+                : sub.status === 'rejected'
+                    ? 'background:rgba(239,68,68,0.18);color:#fca5a5;border:1px solid rgba(239,68,68,0.35);'
+                    : 'background:rgba(245,158,11,0.18);color:#fcd34d;border:1px solid rgba(245,158,11,0.35);';
+            const badgeText = sub.status === 'approved' ? '✅ 已通过' : sub.status === 'rejected' ? '❌ 已驳回' : '⏳ 待审核';
+            const detailLines = [];
+            if (Array.isArray(sub.addedPreview) && sub.addedPreview.length) {
+                const addHtml = sub.addedPreview.map(ent => {
+                    const ids = Array.isArray(ent.gameIds) && ent.gameIds.length ? `（${ent.gameIds.map(escapeHtml).join('、')}）` : '';
+                    return `<div style="font-size:12px;color:#cbd5e1;margin-top:3px;">+ 选手「${escapeHtml(ent.playerName)}」${ids}</div>`;
+                }).join('');
+                detailLines.push(addHtml);
+            }
+            if (Array.isArray(sub.deleteRequests) && sub.deleteRequests.length) {
+                const delHtml = sub.deleteRequests.map(req =>
+                    `<div style="font-size:12px;color:#fca5a5;margin-top:3px;">− 申请删除：选手「${escapeHtml(req.playerName)}」→ ${escapeHtml(req.gameId)}</div>`
+                ).join('');
+                detailLines.push(delHtml);
+            }
+            const reviewTimeText = sub.reviewedAt ? ` · 审核于 ${formatSubmissionTime(sub.reviewedAt)}` : '';
+            const noteHtml = sub.reviewNote ? `<div style="font-size:12px;color:#93c5fd;margin-top:6px;">审核说明：${escapeHtml(sub.reviewNote)}</div>` : '';
+            parts.push(`
+                <div style="padding:12px 14px;border-radius:10px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.09);">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                        <div style="display:flex;align-items:center;gap:8px;">
+                            <span style="font-weight:700;font-size:13px;">#${escapeHtml(String(sub.id))}</span>
+                            <span style="padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;${badgeStyle}">${badgeText}</span>
+                            <span style="font-size:12px;color:#e2e8f0;">${escapeHtml(sub.summary || '')}</span>
+                        </div>
+                        <span style="font-size:11px;color:#94a3b8;">提交于 ${formatSubmissionTime(sub.createdAt)}${reviewTimeText}</span>
+                    </div>
+                    ${detailLines.length ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(255,255,255,0.08);">${detailLines.join('')}</div>` : ''}
+                    ${noteHtml}
+                </div>`);
+        }
+    }
+
+    body.innerHTML = parts.join('');
+    body.querySelector('#btn-clear-pending-deletes')?.addEventListener('click', () => {
+        clearPendingDeleteRequests();
+        updateSubmissionHistoryButtonBadge();
+    });
+}
 const ALIAS_POPOVER_OFFSET_X = 8;
 const CLOUD_MATCH_WEB_THEMES = new Set([
     'dark-esports', 'frost-broadcast', 'black-gold', 'mist-blue', 'glacier-blue'
@@ -853,20 +1078,7 @@ function clampAliasPopoverToViewport(popElement) {
         rect = popElement.getBoundingClientRect();
     }
 
-    const applyFontFit = () => {
-        const aliases = Array.from(popElement.querySelectorAll('.alias-name'));
-        const overflowed = aliases.some(item => item.scrollWidth > item.clientWidth + 1);
-        if (!overflowed) return false;
-
-        popElement.classList.add('alias-fit-sm');
-        const smOverflowed = aliases.some(item => item.scrollWidth > item.clientWidth + 1);
-        if (!smOverflowed) return false;
-
-        popElement.classList.add('alias-fit-xs');
-        return aliases.some(item => item.scrollWidth > item.clientWidth + 1);
-    };
-
-    applyFontFit();
+    // 游戏ID与名称保持统一标准字号，不再根据文本长度自动缩小字体（超长时由 CSS 省略号与 title 提示展示）。
     rect = popElement.getBoundingClientRect();
 
     if (viewportWidth && rect.right > rightEdge) {
@@ -1069,6 +1281,24 @@ if (window.chrome && window.chrome.webview) {
             else if (msg.action === 'identity_result' || msg.action === 'identity_error') {
                 handlePlayerLibraryResult({ ...msg, ok: msg.action === 'identity_result',
                     error: msg.action === 'identity_error' ? String(msg.error || msg.message || '选手库保存失败') : msg.error });
+            }
+            else if (msg.action === 'alias_submit_cleared_deletes') {
+                clearPendingDeleteRequests();
+                updateSubmissionHistoryButtonBadge();
+            }
+            else if (msg.action === 'my_library_submissions') {
+                myLibrarySubmissionsState.loading = false;
+                myLibrarySubmissionsState.loaded = true;
+                if (msg.ok && Array.isArray(msg.submissions)) {
+                    myLibrarySubmissionsState.error = '';
+                    myLibrarySubmissionsState.submissions = msg.submissions;
+                } else {
+                    myLibrarySubmissionsState.error = String(msg.error || '拉取提交记录失败');
+                }
+                updateSubmissionHistoryButtonBadge();
+                if (document.getElementById('submission-history-overlay')?.dataset.open === 'true') {
+                    renderSubmissionHistoryModal();
+                }
             }
             else if (msg.action === 'auth_result' || msg.action === 'start_guard' || msg.action === 'patch_result' || msg.action === 'alias_submit_result' || msg.action === 'alias_sync_result' || msg.action === 'copy_window_clipboard_result' || msg.action === 'kill_obs_url_result' || msg.action === 'key_mapping_error') { showAlert(msg.message); }
             else if (msg.action === 'alias_direct_sync_result') {
@@ -4642,6 +4872,8 @@ function normalizeAliasDbAutoSyncState(value = {}) {
         inFlight: input.inFlight === true,
         manualInFlight: input.manualInFlight === true,
         authorized: input.authorized === true,
+        libraryAdmin: input.libraryAdmin === true,
+        librarySubmitReview: input.librarySubmitReview === true,
         appendSupported: input.appendSupported === true,
         lastSuccessAt: Math.max(0, Number(input.lastSuccessAt || 0)),
         nextDueAt: Math.max(0, Number(input.nextDueAt || 0)),
@@ -4702,7 +4934,11 @@ function renderAliasDbAutoSync(value = aliasDbAutoSyncState || {}) {
     }
 
     const push = document.getElementById('alias-auto-sync-push-result');
-    if (push) push.textContent = `推送：${aliasDbAutoSync.lastPush.message}`;
+    const canPush = aliasDbAutoSync.libraryAdmin || aliasDbAutoSync.librarySubmitReview;
+    if (push) {
+        push.hidden = !canPush;
+        push.textContent = `${aliasDbAutoSync.libraryAdmin ? '发布' : '提交审核'}：${aliasDbAutoSync.lastPush.message}`;
+    }
     const pull = document.getElementById('alias-auto-sync-pull-result');
     if (pull) pull.textContent = `拉取：${aliasDbAutoSync.lastPull.message}`;
 
@@ -4718,12 +4954,31 @@ function renderAliasDbAutoSync(value = aliasDbAutoSyncState || {}) {
     }
 
     const busy = aliasDbAutoSync.inFlight || aliasDbAutoSync.manualInFlight;
-    ['btn-sync-alias-db', 'btn-push-alias-db'].forEach(id => {
-        const button = document.getElementById(id);
-        if (!button) return;
-        button.disabled = busy;
-        button.title = busy ? '自动游戏ID库同步执行中，请稍候' : '';
-    });
+    const syncBtn = document.getElementById('btn-sync-alias-db');
+    if (syncBtn) {
+        syncBtn.disabled = busy;
+        syncBtn.title = busy ? '自动游戏ID库同步执行中，请稍候' : '';
+    }
+    const pushBtn = document.getElementById('btn-push-alias-db');
+    if (pushBtn) {
+        const isDirectAdmin = aliasDbAutoSync.libraryAdmin;
+        const isReviewSubmit = !isDirectAdmin && aliasDbAutoSync.librarySubmitReview;
+        pushBtn.hidden = !isDirectAdmin && !isReviewSubmit;
+        pushBtn.textContent = isDirectAdmin ? '⬆ 发布到云端库（管理员）' : '⬆ 提交云端审核';
+        pushBtn.disabled = busy || (!isDirectAdmin && !isReviewSubmit);
+        pushBtn.title = busy
+            ? '自动游戏ID库同步执行中，请稍候'
+            : (isDirectAdmin
+                ? '管理员直写权限：确认后将直接覆盖更新云端公共库（自动保存旧版快照）'
+                : '需审核推送权限：确认后提交至后台待审队列，等待管理员审核生效');
+    }
+    updateSubmissionHistoryButtonBadge();
+    if ((aliasDbAutoSync.libraryAdmin || aliasDbAutoSync.librarySubmitReview) &&
+        aliasDbAutoSync.authorized &&
+        !myLibrarySubmissionsState.loaded &&
+        !myLibrarySubmissionsState.loading) {
+        requestMyLibrarySubmissions(true);
+    }
     updatePlayerLibraryControls();
 }
 
@@ -5837,7 +6092,9 @@ function renderAliasInputHelp() {
         if (p.declaredJob) html += `　职业=<b>${escapeHtml(p.declaredJob)}</b>`;
         html += `</div>`;
         const aliasRuleError = getAliasValidationError(val);
-        if (p.isOnlyArea) html += `<div class="alias-help-warning">当前只检测到大区，缺少真实ID，例如“${escapeHtml(p.declaredArea)}一~一.”。</div>`;
+        const dupOwner = findDuplicateGameIdOwner(val, pendingAliasPromptName);
+        if (dupOwner) html += `<div class="alias-help-warning">游戏ID【${escapeHtml(val)}】已属于选手【${escapeHtml(dupOwner.ownerName)}】，不同选手不能绑定相同游戏ID。</div>`;
+        else if (p.isOnlyArea) html += `<div class="alias-help-warning">当前只检测到大区，缺少真实ID，例如“${escapeHtml(p.declaredArea)}一~一.”。</div>`;
         else if (aliasRuleError) html += `<div class="alias-help-warning">${escapeHtml(aliasRuleError)}</div>`;
         else if (p.realId && !p.declaredArea && p.isSymbolLike) html += `<div class="alias-help-warning">这是纯符号/难OCR ID，建议加大区提高命中率。</div>`;
         else if (p.jobLike && !p.declaredJob && !p.declaredArea) html += `<div class="alias-help-info">检测到职业词：会按真实ID保存；如要声明职业属性，请写成“真实ID#职业”。</div>`;
@@ -5991,6 +6248,8 @@ function requestPlayerLibraryReset() {
         if (!ok) return;
         const reason = getPlayerLibraryResetBlockReason();
         if (reason) { showAlert(escapeHtml(reason)); return; }
+        clearPendingDeleteRequests();
+        updateSubmissionHistoryButtonBadge();
         sendPlayerIdentityCommand('cmd_identity_reset_local', { confirmed: true, revision });
     }, { okText: '删除本地选手库' });
 }
@@ -6428,8 +6687,15 @@ function promptIdentityIdChange(groupId, name, action, index = -1) {
     };
     const scope = group ? `<br>此操作会更新身份组内所有名称共用的${label}。` : '';
     if (action === 'delete') {
-        showConfirm(`确定删除${label}“${escapeHtml(ids[index])}”吗？${scope}`, ok => {
-            if (ok) save(ids.filter((_, itemIndex) => itemIndex !== index));
+        const deletingId = ids[index];
+        const ownerName = group ? (group.names[0] || name) : name;
+        const ownerCloudId = entry?.cloudId || '';
+        showConfirm(`确定删除${label}“${escapeHtml(deletingId)}”吗？${scope}`, ok => {
+            if (ok) {
+                recordPendingGameIdDelete(ownerName, deletingId, ownerCloudId);
+                updateSubmissionHistoryButtonBadge();
+                save(ids.filter((_, itemIndex) => itemIndex !== index));
+            }
         }, { okText: '删除' + label });
         return;
     }
@@ -6442,10 +6708,26 @@ function promptIdentityIdChange(groupId, name, action, index = -1) {
                 openPrompt(next, '该游戏ID已存在');
                 return;
             }
+            if (!sameAliasStorageEntry(ids[index], next)) {
+                const dup = findDuplicateGameIdOwner(next, group ? group.names[0] : name, groupId);
+                if (dup) {
+                    openPrompt(next, `该游戏ID已属于选手【${escapeHtml(dup.ownerName)}】，不同选手不能共用相同游戏ID`);
+                    return;
+                }
+            }
             if (next !== ids[index]) sendPlayerIdentityCommand('cmd_identity_rename_id', {
                 name: group ? group.names[0] : name, oldId: ids[index], newId: next, revision
             });
             return;
+        }
+        const dup = findDuplicateGameIdOwner(next, group ? group.names[0] : name, groupId);
+        if (dup) {
+            openPrompt(next, `该游戏ID已属于选手【${escapeHtml(dup.ownerName)}】，不同选手不能共用相同游戏ID`);
+            return;
+        }
+        if (action === 'add') {
+            cancelPendingGameIdDelete(group ? (group.names[0] || name) : name, next);
+            updateSubmissionHistoryButtonBadge();
         }
         save(action === 'add' ? [...ids, next] : ids.map((id, itemIndex) => itemIndex === index ? next : id));
     }, { value: initialValue, placeholder: '游戏ID#职业' });
@@ -6574,6 +6856,17 @@ document.getElementById('identity-detail-pane')?.addEventListener('click', event
             showAlert('至少保留一个有效游戏ID。');
             return;
         }
+        const currentGroup = groupId ? playerIdentityState?.groups?.find(g => g.groupId === groupId) : getIdentityGroupForName(name);
+        const currentEntry = currentGroup || findIdentityEntryByName(name);
+        const existingIds = Array.isArray(currentEntry?.ids) ? currentEntry.ids : [];
+        for (const candidateId of ids) {
+            if (existingIds.some(oldId => sameAliasStorageEntry(oldId, candidateId))) continue;
+            const dup = findDuplicateGameIdOwner(candidateId, name, groupId);
+            if (dup) {
+                showAlert(`游戏ID【${escapeHtml(candidateId)}】已属于选手【${escapeHtml(dup.ownerName)}】，不同选手不能拥有相同的游戏ID。`);
+                return;
+            }
+        }
         rememberIdentityEditorDraft(editor);
         sendPlayerIdentityCommand('cmd_identity_update_ids',
             { groupId, name, ids, draftKey: editor.dataset.editorKey });
@@ -6639,9 +6932,49 @@ function hasAtLeastOneAlias(playerName) {
     return getCleanAliases(playerName).length > 0;
 }
 
+function findDuplicateGameIdOwner(aliasValue, currentPlayerName = '', currentGroupId = '') {
+    const candidate = String(aliasValue || '').trim();
+    if (!candidate) return null;
+    const normId = value => String(value || '').normalize('NFC').trim().replace(/\uFF03/g, '#').toLocaleLowerCase();
+    const candNorm = normId(candidate);
+    const sameId = existing => sameAliasStorageEntry(existing, candidate) || normId(existing) === candNorm;
+    const ownNames = new Set();
+    const trimmedName = String(currentPlayerName || '').trim();
+    if (trimmedName) ownNames.add(trimmedName);
+    const ownGroup = (currentGroupId && playerIdentityState?.groups?.find(g => g.groupId === currentGroupId)) ||
+        (trimmedName ? getIdentityGroupForName(trimmedName) : null);
+    if (ownGroup?.names) {
+        for (const member of ownGroup.names) ownNames.add(String(member || '').trim());
+    }
+    if (playerIdentityState) {
+        for (const group of (playerIdentityState.groups || [])) {
+            if (ownGroup && group.groupId === ownGroup.groupId) continue;
+            if ((group.names || []).some(n => ownNames.has(String(n || '').trim()))) continue;
+            const hit = (group.ids || []).find(sameId);
+            if (hit) return { ownerName: (group.names || []).join(' / '), gameId: hit };
+        }
+        for (const [entryName, entry] of identityEntriesByName.entries()) {
+            if (ownNames.has(entryName)) continue;
+            const hit = (entry?.ids || []).find(sameId);
+            if (hit) return { ownerName: entryName, gameId: hit };
+        }
+    }
+    for (const [dbName, dbIds] of Object.entries(playerDB || {})) {
+        if (ownNames.has(dbName) || !Array.isArray(dbIds)) continue;
+        const hit = dbIds.find(sameId);
+        if (hit) return { ownerName: dbName, gameId: hit };
+    }
+    return null;
+}
+
 function bindAliasToPlayer(playerName, aliasName) {
     const aliasClean = normalizeAliasTextForCompare(aliasName);
     if (!playerName || !aliasClean || !canEditPlayerLibrary()) return false;
+    const dup = findDuplicateGameIdOwner(aliasClean, playerName);
+    if (dup) {
+        showAlert(`游戏ID【${escapeHtml(aliasClean)}】已属于选手【${escapeHtml(dup.ownerName)}】，不同选手不能拥有相同的游戏ID。`);
+        return false;
+    }
     const group = getIdentityGroupForName(playerName);
     const entry = findIdentityEntryByName(playerName);
     const ids = uniqueAliasArray(group?.ids || entry?.ids || getAliasesForPlayerName(playerName));
@@ -6660,6 +6993,13 @@ function updateAliasForPlayer(playerName, oldAlias, newAlias) {
     const oldClean = (oldAlias || '').trim();
     const newClean = (newAlias || '').trim();
     if (!playerName || !oldClean || !newClean || !canEditPlayerLibrary()) return false;
+    if (!sameAliasStorageEntry(oldClean, newClean)) {
+        const dup = findDuplicateGameIdOwner(newClean, playerName);
+        if (dup) {
+            showAlert(`游戏ID【${escapeHtml(newClean)}】已属于选手【${escapeHtml(dup.ownerName)}】，不同选手不能拥有相同的游戏ID。`);
+            return false;
+        }
+    }
 
     const group = getIdentityGroupForName(playerName);
     const entry = findIdentityEntryByName(playerName);
@@ -7447,6 +7787,8 @@ function renderAliasMenu(playerName, popElement) {
                     showAlert(`❌ 绑定失败！该游戏ID已被场上选手【${conflictOwner}】占用！`);
                     return;
                 }
+                cancelPendingGameIdDelete(playerName, aliasTrimmed);
+                updateSubmissionHistoryButtonBadge();
 
                 const existingAlias = findSamePlayerAliasBlock(getCleanAliases(playerName), aliasTrimmed);
                 if (existingAlias) {
@@ -7545,6 +7887,9 @@ function renderAliasMenu(playerName, popElement) {
 
             showConfirm(confirmText, (isOk) => {
                 if (isOk && canEditPlayerLibrary()) {
+                    const ownerEntry = findIdentityEntryByName(playerName);
+                    recordPendingGameIdDelete(playerName, targetAlias, ownerEntry?.cloudId || '');
+                    updateSubmissionHistoryButtonBadge();
                     // 发送专属的终极删除指令给 C++
                     if (window.chrome && window.chrome.webview) {
                         window.chrome.webview.postMessage({
@@ -7894,25 +8239,82 @@ document.getElementById('btn-sync-alias-db')?.addEventListener('click', () => {
         showAlert('自动游戏ID库同步正在执行，请稍候。');
         return;
     }
-    showConfirm('确定从云端公共库同步游戏ID数据吗？<br><br>只会合并审核通过的数据，不会删除你本地已有的游戏ID。', (ok) => {
+    showConfirm('确定从云端公共库同步最新选手与游戏ID吗？<br><br>云端公共库的修改、合并与删除会自动同步对齐；你本地临时新建的选手与未入云的游戏ID会保留在本机。', (ok) => {
         if (!ok || !window.chrome?.webview || !canEditPlayerLibrary()) return;
         window.chrome.webview.postMessage({ action: "cmd_sync_alias_db" });
     });
 });
 document.getElementById('btn-push-alias-db')?.addEventListener('click', () => {
     if (!canEditPlayerLibrary()) return;
-    if (aliasDbAutoSyncState?.inFlight) {
-        showAlert('自动游戏ID库同步正在执行，请稍候。');
+    const isDirectAdmin = aliasDbAutoSyncState?.libraryAdmin === true;
+    const isReviewSubmit = !isDirectAdmin && aliasDbAutoSyncState?.librarySubmitReview === true;
+    if (!isDirectAdmin && !isReviewSubmit) {
+        showAlert('云端库由管理员统一维护，当前卡密仅支持拉取同步。');
         return;
     }
-    showConfirm('确定把本地游戏ID库推送到云端待审核吗？<br><br>云端会对比共享库生成新增/删除差异，只有本地库发生变化时才会真正提交。', (ok) => {
+    if (aliasDbAutoSyncState?.inFlight || aliasDbAutoSyncState?.manualInFlight) {
+        showAlert('游戏ID库同步正在执行，请稍候。');
+        return;
+    }
+    const namesSet = new Set();
+    const uniqueGameIds = new Set();
+    const members = (typeof identityMembers !== 'undefined' && Array.isArray(identityMembers)) ? identityMembers : [];
+    if (members.length) {
+        for (const member of members) {
+            const cleanName = String(member?.name || '').trim();
+            if (cleanName) namesSet.add(cleanName);
+            for (const id of (Array.isArray(member?.ids) ? member.ids : [])) {
+                const cleaned = String(id || '').trim().toLowerCase();
+                if (cleaned) uniqueGameIds.add(cleaned);
+            }
+        }
+    } else if (typeof savedDB !== 'undefined' && savedDB && typeof savedDB === 'object') {
+        for (const name of Object.keys(savedDB)) {
+            const cleanName = String(name || '').trim();
+            if (cleanName) namesSet.add(cleanName);
+            for (const id of (Array.isArray(savedDB[name]) ? savedDB[name] : [])) {
+                const cleaned = String(id || '').trim().toLowerCase();
+                if (cleaned) uniqueGameIds.add(cleaned);
+            }
+        }
+    }
+    if (typeof playerDB !== 'undefined' && playerDB && typeof playerDB === 'object') {
+        for (const name of Object.keys(playerDB)) {
+            const cleanName = String(name || '').trim();
+            if (cleanName) namesSet.add(cleanName);
+            for (const id of (Array.isArray(playerDB[name]) ? playerDB[name] : [])) {
+                const cleaned = String(id || '').trim().toLowerCase();
+                if (cleaned) uniqueGameIds.add(cleaned);
+            }
+        }
+    }
+    const playerCount = namesSet.size;
+    const gameIdCount = uniqueGameIds.size;
+    const deleteReqs = isReviewSubmit ? [...pendingDeleteGameIdRequests] : [];
+    const deleteSummaryHtml = deleteReqs.length
+        ? `<br>• 含 <b>${deleteReqs.length} 条删除游戏ID申请</b>：${deleteReqs.slice(0, 4).map(r => `${escapeHtml(r.playerName)}→${escapeHtml(r.gameId)}`).join('、')}${deleteReqs.length > 4 ? ' 等' : ''}`
+        : '';
+    const confirmHtml = isDirectAdmin
+        ? `⚠️ <b>管理员直写发布确认</b><br><br>本次将把本地选手库（共 <b>${playerCount} 位选手 / ${gameIdCount} 个游戏ID</b>）直接覆盖发布为最新云端公共库。<br><br>• 无需后台审核，所有主播下次同步将以此版本为准；<br>• 覆盖前服务端会自动保留旧版快照，可在后台随时一键回滚。<br><br>确定立即覆盖发布吗？`
+        : `📤 <b>提交云端审核确认</b><br><br>本次将把本地变更（库内共 <b>${playerCount} 位选手 / ${gameIdCount} 个游戏ID</b>）提交到云端待审核队列。<br><br>• 提交后不会直接覆盖云端公共库；<br>• 需等待管理员在后台审核通过后才会向全体主播生效；${deleteSummaryHtml}<br><br>确定提交审核吗？`;
+    showConfirm(confirmHtml, (ok) => {
         if (!ok || !window.chrome?.webview || !canEditPlayerLibrary()) return;
         const fullAliasDB = buildFormattedAliasDB();
         window.chrome.webview.postMessage({
             action: "cmd_push_alias_db",
-            data: { fullAliasDB }
+            data: {
+                fullAliasDB,
+                deleteRequests: deleteReqs,
+            }
         });
+    }, {
+        okText: isDirectAdmin ? '确认覆盖发布' : '确认提交审核',
+        cancelText: '取消',
     });
+});
+document.getElementById('btn-submission-history')?.addEventListener('click', () => {
+    setMoreControlsOpen(false);
+    openSubmissionHistoryModal();
 });
 document.getElementById('btn-pro').addEventListener('click', () => window.chrome.webview.postMessage({ action: "cmd_toggle_mfc", show: !isProMode }));
 document.getElementById('btn-appearance')?.addEventListener('click', openAppearancePanel);
@@ -8499,14 +8901,184 @@ setTimeout(() => scheduleLayoutFit(true, 'startup-300ms'), 300);
         document.getElementById('btn-console-open')?.click();
     });
 
+    let windowResizeHintTimer = 0;
+    function showWindowResizeHint(message, durationMs = 2800) {
+        let el = document.getElementById('rd-win-resize-hint');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'rd-win-resize-hint';
+            el.setAttribute('role', 'status');
+            el.setAttribute('aria-live', 'polite');
+            el.style.cssText = [
+                'position:fixed',
+                'left:50%',
+                'bottom:18px',
+                'transform:translateX(-50%) translateY(8px)',
+                'z-index:2147483641',
+                'pointer-events:none',
+                'padding:8px 16px',
+                'border-radius:999px',
+                'background:rgba(17,24,39,0.92)',
+                'color:#f8fafc',
+                'font-size:13px',
+                'font-weight:500',
+                'letter-spacing:0.2px',
+                'box-shadow:0 8px 24px rgba(0,0,0,0.32),0 0 0 1px rgba(255,255,255,0.14)',
+                'backdrop-filter:blur(8px)',
+                'white-space:nowrap',
+                'opacity:0',
+                'transition:opacity 180ms ease,transform 180ms ease',
+            ].join(';');
+            document.body.appendChild(el);
+        }
+        el.textContent = message;
+        el.style.opacity = '1';
+        el.style.transform = 'translateX(-50%) translateY(0)';
+        if (windowResizeHintTimer) {
+            clearTimeout(windowResizeHintTimer);
+            windowResizeHintTimer = 0;
+        }
+        if (durationMs > 0) {
+            windowResizeHintTimer = setTimeout(() => {
+                windowResizeHintTimer = 0;
+                el.style.opacity = '0';
+                el.style.transform = 'translateX(-50%) translateY(8px)';
+            }, durationMs);
+        }
+    }
+
+    function triggerResetWindowSize() {
+        try { window.getSelection?.()?.removeAllRanges?.(); } catch (_) {}
+        rdPost('cmd_web_window_reset_size');
+        showWindowResizeHint('已恢复默认窗口大小', 1800);
+    }
+
+    const DOUBLE_CLICK_RESET_IGNORE_SELECTOR = [
+        'button',
+        'input',
+        'select',
+        'textarea',
+        'a',
+        'label',
+        '[contenteditable]',
+        '.name-wrapper',
+        '.drag-handle',
+        '.popover',
+        '.rd-popover',
+        '.submission-history-overlay',
+        '.console-log-list',
+        'pre',
+        'code',
+        '[role="button"]',
+        '[role="textbox"]',
+        '[role="menuitem"]',
+        '[data-auth-tooltip]',
+    ].join(', ');
+
     document.getElementById('rd-win-min')?.addEventListener('click', () => rdPost('cmd_web_window_minimize'));
     document.getElementById('rd-win-close')?.addEventListener('click', () => rdPost('cmd_web_window_close'));
     document.getElementById('rd-topbar')?.addEventListener('mousedown', event => {
         if (event.button !== 0) return;
         if (event.target.closest('button, input, select, textarea, a, label, [data-auth-tooltip]')) return;
         event.preventDefault();
+        if (event.detail >= 2) {
+            triggerResetWindowSize();
+            return;
+        }
         rdPost('cmd_web_window_drag');
     });
+
+    // 桌面端无边框窗口：任意空白处双击恢复默认大小 + 8 方向透明边缘缩放热区
+    if (window.chrome?.webview) {
+        document.addEventListener('dblclick', event => {
+            if (event.button !== 0) return;
+            const target = event.target;
+            if (!target || typeof target.closest !== 'function') return;
+            // 顶栏已由 mousedown detail>=2 触发，避免重复触发
+            if (target.closest('#rd-topbar')) return;
+            if (target.closest(DOUBLE_CLICK_RESET_IGNORE_SELECTOR)) return;
+            event.preventDefault();
+            triggerResetWindowSize();
+        });
+    }
+
+    if (window.chrome?.webview && !document.getElementById('rd-win-resize-handles')) {
+        const host = document.createElement('div');
+        host.id = 'rd-win-resize-handles';
+        host.setAttribute('aria-hidden', 'true');
+        const edgeDefs = [
+            { edge: 'top', cursor: 'ns-resize', style: 'top:0;left:12px;right:12px;height:5px;' },
+            { edge: 'bottom', cursor: 'ns-resize', style: 'bottom:0;left:12px;right:12px;height:8px;' },
+            { edge: 'left', cursor: 'ew-resize', style: 'left:0;top:12px;bottom:12px;width:8px;' },
+            { edge: 'right', cursor: 'ew-resize', style: 'right:0;top:12px;bottom:12px;width:8px;' },
+            { edge: 'top_left', cursor: 'nwse-resize', style: 'top:0;left:0;width:12px;height:12px;' },
+            { edge: 'top_right', cursor: 'nesw-resize', style: 'top:0;right:0;width:6px;height:6px;' },
+            { edge: 'bottom_left', cursor: 'nesw-resize', style: 'bottom:0;left:0;width:14px;height:14px;' },
+            { edge: 'bottom_right', cursor: 'nwse-resize', style: 'bottom:0;right:0;width:14px;height:14px;' },
+        ];
+        let activeResizePointerId = null;
+        let resizeMoveRaf = 0;
+        let didResizeMove = false;
+        const finishResize = (handleEl) => {
+            if (activeResizePointerId === null) return;
+            const pid = activeResizePointerId;
+            const moved = didResizeMove;
+            activeResizePointerId = null;
+            didResizeMove = false;
+            if (resizeMoveRaf) {
+                cancelAnimationFrame(resizeMoveRaf);
+                resizeMoveRaf = 0;
+            }
+            try { handleEl?.releasePointerCapture?.(pid); } catch (_) {}
+            rdPost('cmd_web_window_resize_end');
+            if (moved) {
+                showWindowResizeHint('已保存自定义窗口大小 · 双击窗口任意空白处可恢复默认', 3200);
+            } else {
+                showWindowResizeHint('拖住边框可调整窗口大小 · 双击窗口任意空白处可恢复默认', 2000);
+            }
+        };
+        edgeDefs.forEach(({ edge, cursor, style }) => {
+            const handle = document.createElement('div');
+            handle.style.cssText = `position:fixed;${style}z-index:2147483640;background:transparent;cursor:${cursor};user-select:none;-webkit-user-select:none;touch-action:none;`;
+            handle.addEventListener('pointerdown', event => {
+                if (event.button !== 0) return;
+                event.preventDefault();
+                event.stopPropagation();
+                activeResizePointerId = event.pointerId;
+                didResizeMove = false;
+                try { handle.setPointerCapture(event.pointerId); } catch (_) {}
+                rdPost(`cmd_web_window_resize_${edge}`);
+                showWindowResizeHint('正在调整窗口大小 · 双击窗口任意空白处可恢复默认', 0);
+            });
+            handle.addEventListener('pointermove', event => {
+                if (activeResizePointerId !== event.pointerId) return;
+                event.preventDefault();
+                didResizeMove = true;
+                if (!resizeMoveRaf) {
+                    resizeMoveRaf = requestAnimationFrame(() => {
+                        resizeMoveRaf = 0;
+                        if (activeResizePointerId !== null) {
+                            rdPost('cmd_web_window_resize_move');
+                        }
+                    });
+                }
+            });
+            handle.addEventListener('pointerup', event => {
+                if (activeResizePointerId !== event.pointerId) return;
+                event.preventDefault();
+                finishResize(handle);
+            });
+            handle.addEventListener('pointercancel', event => {
+                if (activeResizePointerId !== event.pointerId) return;
+                finishResize(handle);
+            });
+            handle.addEventListener('lostpointercapture', () => {
+                if (activeResizePointerId !== null) finishResize(handle);
+            });
+            host.appendChild(handle);
+        });
+        document.body.appendChild(host);
+    }
 
     // ---------- 状态 ----------
     function rdMonitorState() {

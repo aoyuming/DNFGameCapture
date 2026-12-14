@@ -81,6 +81,8 @@ struct DnfCloudAuthSuccess {
     bool serverAuthV2 = false;
     std::string serverSessionToken;
     std::string playerNamePolicy;
+    bool libraryAdmin = false;
+    bool librarySubmitReview = false;
 };
 
 struct DnfCloudAuthFailure {
@@ -221,12 +223,16 @@ static bool DnfCheckServerV2Binding(const CString& endpoint,
     long long duration, long long& outExpTime, CString& outCloudServerUrl,
     std::string& outSessionToken, std::string& outPlayerNamePolicy,
     CString& errorMsg, bool& networkFailure,
-    long long& outBannedUntil);
+    long long& outBannedUntil, bool* outLibraryAdmin = nullptr,
+    bool* outLibrarySubmitReview = nullptr);
 static bool DnfFetchV2PublicAliasDb(const CString& endpoint,
     const std::string& sessionToken, const std::string& deviceId,
     std::string& publicAliasDbJson, CString& errorMsg,
     std::uint64_t* outRevision = nullptr,
     bool* outAppendSupported = nullptr);
+static bool DnfAdminPublishV2PlayerLibrary(const CString& endpoint,
+    const std::string& sessionToken, const std::string& deviceId,
+    const std::string& body, CString& resultMessage);
 static bool DnfSubmitV2PlayerLibrary(const CString& endpoint,
     const std::string& sessionToken, const std::string& deviceId,
     const std::string& body, CString& resultMessage,
@@ -5990,6 +5996,7 @@ BEGIN_MESSAGE_MAP(CDNFGameCaptureDlg, CWnd)
     ON_MESSAGE(WM_STARTUP_STAGE, &CDNFGameCaptureDlg::OnStartupStage)
     ON_MESSAGE(WM_CLOUD_PROGRESS, &CDNFGameCaptureDlg::OnCloudProgress)
     ON_MESSAGE(WM_ALIAS_MANUAL_SYNC_RESULT, &CDNFGameCaptureDlg::OnAliasManualSyncResult)
+    ON_MESSAGE(WM_MY_LIBRARY_SUBMISSIONS_RESULT, &CDNFGameCaptureDlg::OnMyLibrarySubmissionsResult)
     ON_MESSAGE(WM_CAPTURE_SOURCE_SWITCH_DONE, &CDNFGameCaptureDlg::OnCaptureSourceSwitchDone)
     ON_MESSAGE(WM_CAMERA_LIST_READY, &CDNFGameCaptureDlg::OnCameraListReady)
     ON_CBN_DROPDOWN(1031, &CDNFGameCaptureDlg::OnCbnDropdownTargetWindow)
@@ -6458,10 +6465,14 @@ LRESULT CDNFGameCaptureDlg::OnUpdateAuthTime(WPARAM wParam, LPARAM lParam) {
     m_bIsAuthValid = refreshedAuthValid;
     if (authSuccess->serverAuthV2) {
         m_cloudPlayerNamePolicy = authSuccess->playerNamePolicy;
+        m_cloudLibraryAdmin = authSuccess->libraryAdmin;
+        m_cloudLibrarySubmitReview = authSuccess->librarySubmitReview;
         m_playerNamePolicyReady = m_cloudPlayerNamePolicy == "none";
         m_playerNamePolicyAttemptedThisRun = false;
     } else {
         m_cloudPlayerNamePolicy = "none";
+        m_cloudLibraryAdmin = false;
+        m_cloudLibrarySubmitReview = false;
         m_playerNamePolicyReady = true;
         m_playerNamePolicyAttemptedThisRun = true;
     }
@@ -6976,12 +6987,15 @@ bool CDNFGameCaptureDlg::BeginLicenseLeaseEndpointRefresh()
         CString cloudResult;
         std::string sessionToken;
         std::string playerNamePolicy;
+        bool libraryAdmin = false;
+        bool librarySubmitReview = false;
         bool networkFailure = false;
         long long bannedUntil = -1;
         if (useServerAuthV2) {
             const bool ok = DnfCheckServerV2Binding(endpoint, manifestUrl,
                 licenseKey, machineId, duration, cloudExpTime, cloudServerUrl,
-                sessionToken, playerNamePolicy, cloudResult, networkFailure, bannedUntil);
+                sessionToken, playerNamePolicy, cloudResult, networkFailure, bannedUntil,
+                &libraryAdmin, &librarySubmitReview);
             if (ok) cloudResult = L"OK";
         }
         else {
@@ -7001,6 +7015,8 @@ bool CDNFGameCaptureDlg::BeginLicenseLeaseEndpointRefresh()
             success->serverAuthV2 = useServerAuthV2;
             success->serverSessionToken = std::move(sessionToken);
             success->playerNamePolicy = std::move(playerNamePolicy);
+            success->libraryAdmin = libraryAdmin;
+            success->librarySubmitReview = librarySubmitReview;
             success->leaseEndpointRefresh = true;
             if (!::PostMessage(hWnd, WM_UPDATE_AUTH_TIME, 0,
                 reinterpret_cast<LPARAM>(success))) {
@@ -7065,11 +7081,14 @@ bool CDNFGameCaptureDlg::BeginLicenseCloudCheck(const CString& inputKey, bool ma
             CString cloudServerUrl;
             std::string sessionToken;
             std::string playerNamePolicy;
+            bool libraryAdmin = false;
+            bool librarySubmitReview = false;
             bool networkFailure = false;
             if (useServerAuthV2) {
                 const bool ok = DnfCheckServerV2Binding(endpoint, manifestUrl,
                     normalized, hwid, duration, cloudExpTime, cloudServerUrl,
-                    sessionToken, playerNamePolicy, cloudResult, networkFailure, bannedUntil);
+                    sessionToken, playerNamePolicy, cloudResult, networkFailure, bannedUntil,
+                    &libraryAdmin, &librarySubmitReview);
                 if (ok) cloudResult = L"OK";
                 serviceFailure = networkFailure;
                 accountBanned = !ok && cloudResult.Find(L"account_banned") >= 0;
@@ -7092,6 +7111,8 @@ bool CDNFGameCaptureDlg::BeginLicenseCloudCheck(const CString& inputKey, bool ma
                     success->serverAuthV2 = useServerAuthV2;
                     success->serverSessionToken = std::move(sessionToken);
                     success->playerNamePolicy = std::move(playerNamePolicy);
+                    success->libraryAdmin = libraryAdmin;
+                    success->librarySubmitReview = librarySubmitReview;
                     if (!::PostMessage(hWnd, WM_UPDATE_AUTH_TIME, 0,
                         reinterpret_cast<LPARAM>(success))) {
                         delete success;
@@ -7545,12 +7566,15 @@ static bool DnfCheckServerV2Binding(const CString& endpoint,
     long long duration, long long& outExpTime, CString& outCloudServerUrl,
     std::string& outSessionToken, std::string& outPlayerNamePolicy,
     CString& errorMsg, bool& networkFailure,
-    long long& outBannedUntil)
+    long long& outBannedUntil, bool* outLibraryAdmin,
+    bool* outLibrarySubmitReview)
 {
     outExpTime = 0;
     outCloudServerUrl.Empty();
     outSessionToken.clear();
     outPlayerNamePolicy.clear();
+    if (outLibraryAdmin) *outLibraryAdmin = false;
+    if (outLibrarySubmitReview) *outLibrarySubmitReview = false;
     errorMsg.Empty();
     networkFailure = false;
     outBannedUntil = -1;
@@ -7662,6 +7686,8 @@ static bool DnfCheckServerV2Binding(const CString& endpoint,
             return false;
         }
         outPlayerNamePolicy = value;
+        if (outLibraryAdmin) *outLibraryAdmin = reply.value("libraryAdmin", false);
+        if (outLibrarySubmitReview) *outLibrarySubmitReview = reply.value("librarySubmitReview", false);
         return true;
     }
     networkFailure = true;
@@ -7873,6 +7899,55 @@ static bool DnfPrepareV2PlayerLibraryPayload(const std::string& aliasDbPayload,
     return true;
 }
 
+static bool DnfAdminPublishV2PlayerLibrary(const CString& endpoint,
+    const std::string& sessionToken, const std::string& deviceId,
+    const std::string& body, CString& resultMessage)
+{
+    resultMessage.Empty();
+    if (endpoint.IsEmpty() || sessionToken.empty() || deviceId.empty()) {
+        resultMessage = L"服务器授权会话未就绪。";
+        return false;
+    }
+    std::string response;
+    DWORD status = 0;
+    bool networkFailure = false;
+    if (!DnfHttpRequestUtf8(endpoint, L"POST", L"/api/v2/player-library/admin-publish",
+        &body, response, resultMessage, DNF_ALIAS_DB_REQUEST_TIMEOUT_MS,
+        status, networkFailure, &sessionToken, &deviceId)) {
+        if (resultMessage.IsEmpty()) resultMessage = L"管理员发布云端库请求失败或超时。";
+        return false;
+    }
+    const json reply = json::parse(response, nullptr, false);
+    if (status >= 200 && status < 300 && reply.is_object() && reply.value("ok", false)) {
+        const auto rev = reply.value("revision", 0ULL);
+        const auto entCount = reply.value("entityCount", 0ULL);
+        const auto gidCount = reply.value("gameIdCount", 0ULL);
+        resultMessage.Format(L"管理员已发布云端库（版本 v%llu，共 %llu 位选手 / %llu 个游戏ID，旧版已自动留存回滚快照）",
+            static_cast<unsigned long long>(rev),
+            static_cast<unsigned long long>(entCount),
+            static_cast<unsigned long long>(gidCount));
+        return true;
+    }
+    const std::string code = reply.is_object() && reply.contains("code") && reply["code"].is_string() ?
+        reply["code"].get<std::string>() : "发布失败";
+    if (code == "admin_required") {
+        resultMessage = L"当前卡密没有云端库管理员直写权限。";
+        return false;
+    }
+    if (code == "ownership_conflict" && reply.contains("conflicts") && reply["conflicts"].is_array() && !reply["conflicts"].empty()) {
+        const auto& first = reply["conflicts"][0];
+        const std::string kind = first.value("kind", std::string());
+        const std::string val = first.value("value", std::string());
+        const CString valText = CA2W(val.c_str(), CP_UTF8);
+        resultMessage = kind == "gameIds"
+            ? (L"发布被拦截：游戏ID「" + valText + L"」被多位不同选手共用，请先修正重复后再发布。")
+            : (L"发布被拦截：选手名称「" + valText + L"」归属冲突，请先修正后再发布。");
+        return false;
+    }
+    resultMessage = L"发布云端库失败：" + CString(CA2W(code.c_str(), CP_UTF8));
+    return false;
+}
+
 static bool DnfSubmitV2PlayerLibrary(const CString& endpoint,
     const std::string& sessionToken, const std::string& deviceId,
     const std::string& body, CString& resultMessage,
@@ -7910,12 +7985,57 @@ static bool DnfSubmitV2PlayerLibrary(const CString& endpoint,
     case dnf::player_library_sync::SubmissionStatus::AlreadyPending:
         resultMessage = L"相同内容已在审核区，已跳过重复推送。";
         break;
-    case dnf::player_library_sync::SubmissionStatus::PendingReview:
-        resultMessage = L"已提交服务器审核区，等待管理员审核";
+    case dnf::player_library_sync::SubmissionStatus::PendingReview: {
+        const auto delCount = reply.is_object() ? reply.value("deleteRequestCount", 0) : 0;
+        const auto subId = reply.is_object() ? reply.value("submissionId", 0ULL) : 0ULL;
+        if (delCount > 0) {
+            resultMessage.Format(L"已提交服务器审核区（#%llu，含 %d 条删除申请），等待管理员审核",
+                static_cast<unsigned long long>(subId), delCount);
+        }
+        else if (subId > 0) {
+            resultMessage.Format(L"已提交服务器审核区（#%llu），等待管理员审核",
+                static_cast<unsigned long long>(subId));
+        }
+        else {
+            resultMessage = L"已提交服务器审核区，等待管理员审核";
+        }
         break;
+    }
     default:
         resultMessage = L"服务器投稿已接收";
         break;
+    }
+    return true;
+}
+
+struct DnfMyLibrarySubmissionsResult {
+    std::shared_ptr<std::atomic<bool>> lifetime;
+    bool ok = false;
+    std::string responseJson;
+    CString error;
+};
+
+static bool DnfFetchV2MyLibrarySubmissions(const CString& endpoint,
+    const std::string& sessionToken, const std::string& deviceId,
+    std::string& responseJson, CString& errorMsg)
+{
+    responseJson.clear();
+    errorMsg.Empty();
+    if (endpoint.IsEmpty() || sessionToken.empty() || deviceId.empty()) {
+        errorMsg = L"服务器授权会话未就绪。";
+        return false;
+    }
+    DWORD status = 0;
+    bool networkFailure = false;
+    if (!DnfHttpRequestUtf8(endpoint, L"GET", L"/api/v2/player-library/my-submissions",
+        nullptr, responseJson, errorMsg, DNF_ALIAS_DB_REQUEST_TIMEOUT_MS,
+        status, networkFailure, &sessionToken, &deviceId)) {
+        if (errorMsg.IsEmpty()) errorMsg = L"拉取提交审核记录失败或超时。";
+        return false;
+    }
+    if (status < 200 || status >= 300) {
+        errorMsg.Format(L"拉取提交审核记录失败（HTTP %lu）。", static_cast<unsigned long>(status));
+        return false;
     }
     return true;
 }
@@ -8910,7 +9030,8 @@ LRESULT CDNFGameCaptureDlg::OnCloudProgress(WPARAM wParam, LPARAM lParam)
 }
 
 void CDNFGameCaptureDlg::StartManualAliasDbSync(bool pull,
-    const std::string& aliasDbPayload, int mainCount, int pairCount)
+    const std::string& aliasDbPayload, int mainCount, int pairCount,
+    const std::string& deleteRequestsJson)
 {
     if (!pull && !m_playerNamePolicyReady) {
         const CString message = L"正在整理本机数字前缀选手，整理完成后才能投稿。";
@@ -9028,9 +9149,21 @@ void CDNFGameCaptureDlg::StartManualAliasDbSync(bool pull,
                 return;
             }
             submitRequest = std::move(preparedPayload);
+            bool hasDeleteRequests = false;
+            if (!deleteRequestsJson.empty() && !m_cloudLibraryAdmin) {
+                const json delArr = json::parse(deleteRequestsJson, nullptr, false);
+                if (delArr.is_array() && !delArr.empty()) {
+                    json payloadObj = json::parse(submitRequest, nullptr, false);
+                    if (payloadObj.is_object()) {
+                        payloadObj["deleteRequests"] = delArr;
+                        submitRequest = payloadObj.dump();
+                        hasDeleteRequests = true;
+                    }
+                }
+            }
             submittedSignature = dnf::player_library_sync::SubmissionSignature(
                 json::parse(submitRequest), std::string(CW2A(serverEndpoint, CP_UTF8)), serverDeviceId, keyUtf8);
-            if (m_playerLibraryPushTracker.ShouldSkip(submittedSignature)) {
+            if (!hasDeleteRequests && m_playerLibraryPushTracker.ShouldSkip(submittedSignature)) {
                 m_aliasManualSyncInFlight = false;
                 const CString message = L"本地游戏ID库没有变化，已跳过推送。";
                 SendCloudProgress(L"alias_manual", L"complete", 100, message);
@@ -9039,9 +9172,12 @@ void CDNFGameCaptureDlg::StartManualAliasDbSync(bool pull,
                 return;
             }
         }
+        const bool isLibraryAdmin = m_cloudLibraryAdmin;
+        const bool isLibrarySubmitReview = m_cloudLibrarySubmitReview;
         std::thread([notifyWindow, lifetime, generation, pull, keyUtf8,
             hwidUtf8, submitRequest, containedNakedAliasCount, useServerAuthV2,
-            serverEndpoint, serverSessionToken, serverDeviceId, v2Scope, submittedSignature]() {
+            serverEndpoint, serverSessionToken, serverDeviceId, v2Scope, submittedSignature,
+            isLibraryAdmin, isLibrarySubmitReview]() {
             auto result = std::make_unique<DnfManualAliasDbSyncResult>();
             result->generation = generation;
             result->lifetime = lifetime;
@@ -9084,9 +9220,24 @@ void CDNFGameCaptureDlg::StartManualAliasDbSync(bool pull,
             }
             else {
                 if (useServerAuthV2) {
-                    result->ok = DnfSubmitV2PlayerLibrary(serverEndpoint,
-                        serverSessionToken, serverDeviceId, submitRequest,
-                        result->message, result->pushStatus);
+                    if (isLibraryAdmin) {
+                        result->ok = DnfAdminPublishV2PlayerLibrary(serverEndpoint,
+                            serverSessionToken, serverDeviceId, submitRequest,
+                            result->message);
+                        result->pushStatus = result->ok
+                            ? dnf::player_library_sync::SubmissionStatus::NoChanges
+                            : dnf::player_library_sync::SubmissionStatus::Failed;
+                    }
+                    else if (isLibrarySubmitReview) {
+                        result->ok = DnfSubmitV2PlayerLibrary(serverEndpoint,
+                            serverSessionToken, serverDeviceId, submitRequest,
+                            result->message, result->pushStatus);
+                    }
+                    else {
+                        result->ok = false;
+                        result->message = L"当前卡密没有云端库推送权限。";
+                        result->pushStatus = dnf::player_library_sync::SubmissionStatus::Failed;
+                    }
                 }
                 else {
                     result->message = DnfSubmitAliasDbRequest(
@@ -9094,9 +9245,12 @@ void CDNFGameCaptureDlg::StartManualAliasDbSync(bool pull,
                     result->ok = result->message.Find(L"成功") >= 0;
                 }
                 if (lifetime->load(std::memory_order_acquire)) {
+                    const char* doneMsg = isLibraryAdmin
+                        ? (result->ok ? "管理员发布已完成" : "发布云端库失败")
+                        : (result->ok ? "已提交云端，等待管理员审核" : "提交云端审核失败");
                     DnfPostCloudProgress(notifyWindow, "alias_manual",
                         result->ok ? "complete" : "failed", 92,
-                        result->ok ? "云端已返回投稿结果" : "云端投稿失败", false, generation, lifetime, v2Scope);
+                        doneMsg, false, generation, lifetime, v2Scope);
                 }
             }
 
@@ -9186,7 +9340,73 @@ LRESULT CDNFGameCaptureDlg::OnAliasManualSyncResult(WPARAM wParam,
     AppLog(L"☁️ [共享库] " + message, color);
     DnfSendWebToast(m_pWebDlg,
         result->pull ? L"alias_sync_result" : L"alias_submit_result", message);
+    if (!result->pull && success && m_pWebDlg) {
+        json clearMsg;
+        clearMsg["action"] = "alias_submit_cleared_deletes";
+        m_pWebDlg->SendStateToWeb(CString(CA2W(clearMsg.dump().c_str(), CP_UTF8)));
+    }
     BroadcastStateToWeb();
+    // After a successful admin publish, refresh the local mirror baseline from cloud so cloudIds stay aligned.
+    if (!result->pull && success && result->useServerAuthV2 && m_cloudLibraryAdmin) {
+        StartManualAliasDbSync(true);
+    }
+    if (!result->pull && success && result->useServerAuthV2 && (m_cloudLibraryAdmin || m_cloudLibrarySubmitReview)) {
+        FetchMyLibrarySubmissions();
+    }
+    return 0;
+}
+
+void CDNFGameCaptureDlg::FetchMyLibrarySubmissions()
+{
+    if (!m_cloudServerAuthV2) return;
+    const CString serverEndpoint = m_cloudMatchServerUrl;
+    const std::string serverSessionToken = m_cloudServerSessionToken;
+    const std::string serverDeviceId = std::string(CW2A(GetMachineID(), CP_UTF8));
+    if (serverEndpoint.IsEmpty() || serverSessionToken.empty() || serverDeviceId.empty()) return;
+
+    const HWND notifyWindow = GetSafeHwnd();
+    const auto lifetime = m_aliasAutoSyncLifetime;
+    if (!notifyWindow || !lifetime) return;
+
+    std::thread([notifyWindow, lifetime, serverEndpoint, serverSessionToken, serverDeviceId]() {
+        auto res = std::make_unique<DnfMyLibrarySubmissionsResult>();
+        res->lifetime = lifetime;
+        res->ok = DnfFetchV2MyLibrarySubmissions(serverEndpoint, serverSessionToken, serverDeviceId,
+            res->responseJson, res->error);
+        auto* raw = res.release();
+        if (!lifetime->load(std::memory_order_acquire) ||
+            !::PostMessage(notifyWindow, WM_MY_LIBRARY_SUBMISSIONS_RESULT, 0, reinterpret_cast<LPARAM>(raw))) {
+            delete raw;
+        }
+    }).detach();
+}
+
+LRESULT CDNFGameCaptureDlg::OnMyLibrarySubmissionsResult(WPARAM wParam, LPARAM lParam)
+{
+    (void)wParam;
+    std::unique_ptr<DnfMyLibrarySubmissionsResult> res(
+        reinterpret_cast<DnfMyLibrarySubmissionsResult*>(lParam));
+    if (!res || !res->lifetime || !res->lifetime->load(std::memory_order_acquire) || !m_pWebDlg) {
+        return 0;
+    }
+    json msg;
+    msg["action"] = "my_library_submissions";
+    if (res->ok) {
+        const json parsed = json::parse(res->responseJson, nullptr, false);
+        if (parsed.is_object() && parsed.value("ok", false) && parsed.contains("submissions") && parsed["submissions"].is_array()) {
+            msg["ok"] = true;
+            msg["submissions"] = parsed["submissions"];
+        }
+        else {
+            msg["ok"] = false;
+            msg["error"] = "服务器返回提交记录格式无效";
+        }
+    }
+    else {
+        msg["ok"] = false;
+        msg["error"] = std::string(CW2A(res->error.IsEmpty() ? L"拉取提交记录失败" : res->error, CP_UTF8));
+    }
+    m_pWebDlg->SendStateToWeb(CString(CA2W(msg.dump().c_str(), CP_UTF8)));
     return 0;
 }
 
@@ -17442,6 +17662,12 @@ void CDNFGameCaptureDlg::QueuePlayerLibraryImport(const std::string& payload,
         completed(failure);
         return;
     }
+    if (root.contains("libraryAdmin") && root["libraryAdmin"].is_boolean()) {
+        m_cloudLibraryAdmin = root["libraryAdmin"].get<bool>();
+    }
+    if (root.contains("librarySubmitReview") && root["librarySubmitReview"].is_boolean()) {
+        m_cloudLibrarySubmitReview = root["librarySubmitReview"].get<bool>();
+    }
     // Only public-library pulls opt into partial ownership handling, never match imports.
     root["skipOwnershipConflicts"] = true;
     const auto request = m_playerLibraryStore->ImportV2(root);
@@ -18607,6 +18833,12 @@ LRESULT CDNFGameCaptureDlg::OnAliasDbAutoSyncResult(WPARAM wParam,
             }
 
             if (pending->useServerAuthV2 && committed.ok) {
+                // Cloud library is strictly admin-managed; automatic sync only pulls authoritative cloud updates.
+                pending->pushOk = true;
+                pending->pushStatus = dnf::player_library_sync::SubmissionStatus::NoChanges;
+                pending->pushMessage = "云端库由管理员维护，已跳过自动上传";
+            }
+            if (false && pending->useServerAuthV2 && committed.ok) {
                 if (pending->localPayloadEmpty && !pending->libraryPartial) {
                     pending->pushOk = true;
                     pending->pushMessage = "本地没有可追加的游戏ID，跳过上传";
@@ -20977,15 +21209,26 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
         }
         else if (action == "cmd_push_alias_db" && m_playerLibraryStore) {
             const auto snapshot = std::atomic_load(&m_playerLibrarySnapshot);
-            if (!snapshot || IsPlayerLibraryBusy() || m_aliasAutoSyncInFlight || m_aliasManualSyncInFlight) {
+            if (m_cloudServerAuthV2 && !m_cloudLibraryAdmin && !m_cloudLibrarySubmitReview) {
+                DnfSendWebToast(m_pWebDlg, L"alias_submit_result", L"云端库由管理员统一维护，当前卡密仅支持拉取同步。");
+            }
+            else if (!snapshot || IsPlayerLibraryBusy() || m_aliasAutoSyncInFlight || m_aliasManualSyncInFlight) {
                 DnfSendWebToast(m_pWebDlg, L"alias_submit_result", L"选手库正在加载、保存或同步，请稍后重试。");
             }
             else {
                 int names = 0;
                 int ids = 0;
                 const auto payload = BuildAliasDbJsonPayload(names, ids);
-                StartManualAliasDbSync(false, payload, names, ids);
+                std::string deleteRequestsJson;
+                if (j.contains("data") && j["data"].is_object() &&
+                    j["data"].contains("deleteRequests") && j["data"]["deleteRequests"].is_array()) {
+                    deleteRequestsJson = j["data"]["deleteRequests"].dump();
+                }
+                StartManualAliasDbSync(false, payload, names, ids, deleteRequestsJson);
             }
+        }
+        else if (action == "cmd_fetch_my_library_submissions") {
+            FetchMyLibrarySubmissions();
         }
         else if (action == "cmd_push_alias_db") {
             if (m_aliasAutoSyncInFlight || m_aliasManualSyncInFlight) {
@@ -21485,6 +21728,8 @@ json CDNFGameCaptureDlg::DnfBuildSharedWebStateJson()
         : 0;
     aliasDbAutoSync["appendSupported"] = m_aliasAutoSyncAppendSupported;
     aliasDbAutoSync["authorized"] = HasAuthorizedCloudMatchEndpoint();
+    aliasDbAutoSync["libraryAdmin"] = m_cloudLibraryAdmin;
+    aliasDbAutoSync["librarySubmitReview"] = m_cloudLibrarySubmitReview;
     aliasDbAutoSync["lastPush"] = {
         { "status", DnfJsonUtf8(m_aliasAutoSyncLastPushStatus) },
         { "message", DnfJsonUtf8(m_aliasAutoSyncLastPushMessage) }
