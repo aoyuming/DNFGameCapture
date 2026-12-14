@@ -1,8 +1,8 @@
 # DNF点将工具（DNFGameCapture）项目说明
 
-一键 Release x64 编译并生成客户端更新包：powershell -ExecutionPolicy Bypass -File scripts\build-and-package-client.ps1。更新包默认生成在仓库根目录 x64\Release\update_v602.zip，不会覆盖该目录中的本地配置或选手数据。
+一键 Release x64 编译并生成客户端更新包：powershell -ExecutionPolicy Bypass -File scripts\build-and-package-client.ps1。更新包默认生成在仓库根目录 x64\Release\update_v610.zip，不会覆盖该目录中的本地配置或选手数据。
 
-当前版本：**6.0.2**（EXE FileVersion / ProductVersion `6.0.2.0`，前端缓存标识 `20261108-6.0.2-1`）
+当前版本：**6.1.0**（EXE FileVersion / ProductVersion `6.1.0.0`，前端缓存标识 `20261214-6.1.0-1`）
 
 面向 DNF 擂台 / 赛事直播的自动人头记分与主播工具。
 
@@ -31,7 +31,7 @@
 | `VoiceCloudCache.h` | 云端音色目录与音频缓存。 |
 | `HpBarCalibration*.h` | 血条百分比检测区域微调。 |
 | `MutualDeathTriggerPolicy.h` | 同归于尽时对侧 OCR 补触发策略。 |
-| `KeyMapping*.cpp/.h` | 全局按键映射与局域网按键服务。 |
+| `KeyMapping*.cpp/.h` | 全局按键映射与双机协同局域网服务（端口 `18778`，含私网 IP 校验、全量比赛与击杀记录同步、实时血条/状态遥测、远程操控指令与采集端静默保护）。 |
 | `OcrServiceHealth.h` | Umi-OCR 后台健康监测。 |
 | `CrashDump.*` | 崩溃转储。 |
 | `web前端/` | 前端：`index.html` / `main.js` / `style.css`（主界面），`kill.*`（展示页与特效），`keys.*`（按键页），`scene-rules*.js/.css`（场景规则），`scene-state-ui.js`（情景状态面板），`autocomplete-worker.js`。 |
@@ -54,6 +54,10 @@
 5. 触发后回溯历史帧调用 Umi-OCR；`NameMatcher` + `TemporalIdentityMatcher` 结合游戏ID、大区、职业、座位与时间窗确认击杀者 / 死亡者。**5.5.7 起候选按队伍收窄**：大 X 出现在哪一侧，死者就在该物理侧所属队伍（左=红队 `team 0`、右=蓝队 `team 1`）里匹配，杀手只在对面队伍里找；该侧 4 人名单不完整时回退到上场 8 人。`翻转红蓝` 不影响这条规则。同归于尽时由 `MutualDeathTriggerPolicy` 在 1500 ms 窗口内补触发对侧。
 6. 更新击杀 / 死亡 / AK / 连杀 / 一血 / 终结 / 复仇，执行**场景规则**（横幅 + 语音），广播状态给前端，写 OBS TXT。
 7. **队胜横幅识别（5.5.6）**：在 2560×1440 基准下 12 个彩色点 + 10 个黑色点（红胜 / 蓝胜共用同一组坐标，仅彩色点期望颜色不同）。黑色点必须全中，彩色点 ≥ 8/12，且红蓝不打平，**命中 1 帧**即给对应队伍比分 +1，随后进入局间冷却。预览画面实时绘制识别框和每个点的命中状态。
+8. **双机协同（更多 → 双机协同）**：支持游戏机作 **服务器端（采集画面端）**、推流机作 **客户端（操控端）** 通过局域网 `18778` 端口协同：
+   - **以服务器为准**：服务器全量推送红蓝比分、8 人名单与游戏 ID、战绩、最多 100 条完整击杀记录、实时血条与回合血量、操作历史、场景静默重写序、监控状态及 C++ 采集日志；
+   - **采集端静默模式**：服务器默认开启静默模式（静音、隐藏本机展示/全屏特效/按键窗口，报错与校验告警转发到推流机弹窗），确保游戏屏零露馅；
+   - **客户端纯操控（硬禁用本地 OCR）**：客户端禁用本机画面采集、本地 Umi-OCR 与专业校准窗口，所有操控指令（启停监控、切算法、翻转红蓝、重置战绩、撤销击杀、撤销/重做历史、编辑名单/比分）统一经 `remote_control_v1` 转发服务器权威执行；推流机本机负责输出 OBS TXT、`18777` 击杀展示页、全屏特效与语音播报。
 
 ---
 
@@ -134,7 +138,7 @@
   powershell -ExecutionPolicy Bypass -File scripts\build-and-package-client.ps1
   ```
 
-  编译中间文件放在 `%LOCALAPPDATA%\DNFGameCapture\builds\`；更新包生成到仓库根目录 `x64\Release\update_v602.zip`（不是内层 `DNFGameCapture\x64\`）。重编译会在新包完整生成后替换同名 ZIP，不覆盖该目录中的 EXE、本地配置或选手数据。
+  编译中间文件放在 `%LOCALAPPDATA%\DNFGameCapture\builds\`；更新包生成到仓库根目录 `x64\Release\update_v610.zip`（不是内层 `DNFGameCapture\x64\`）。重编译会在新包完整生成后替换同名 ZIP，不覆盖该目录中的 EXE、本地配置或选手数据。
 - 测试服构建必须显式加 `/p:DnfCloudEnvironment=Test`，并使用单独输出目录；不要用正式版打包脚本发布测试构建。
 - 打包脚本会同步当前前端和随包语音资源，并校验 EXE 文件版本、正式服务器清单及运行文件白名单。
 - 改版本号要同步：`DNFGameCaptureDlg.h` 的 `CURRENT_VERSION`、`DNFGameCapture.rc`（UTF-16 LE，FILEVERSION / PRODUCTVERSION 和字符串）、`scripts/package-production-client.ps1`、`scripts/streamer-tools-test.cjs`、`scripts/installer/DNFGameCapture-setup.iss`。用 `node scripts/streamer-tools-test.cjs` 检查是否一致。

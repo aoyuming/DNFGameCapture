@@ -35,6 +35,7 @@ struct KeyMappingLanStatusSnapshot
     bool teamSyncSupported = false;
     bool teamSyncPushSupported = false;
     bool teamSyncBidirectionalSupported = false;
+    bool remoteControlSupported = false;
     bool teamSyncSubscribed = false;
     bool teamSyncClientWriteAllowed = false;
     bool teamSyncAutoSend = false;
@@ -68,6 +69,13 @@ public:
     void SetTeamSyncAutoSend(bool enabled);
     void CompleteTeamSyncProposal(const std::string& sourceId, unsigned int proposalId,
         bool accepted, const std::string& reason);
+    unsigned int SendRemoteCommand(const std::string& action, const std::string& payloadJson,
+        std::string& error);
+    void CompleteRemoteCommand(const std::string& sourceId, unsigned int cmdId,
+        bool ok, const std::string& code, const std::string& message);
+    void SetCaptureTelemetry(const std::string& telemetryJson, bool immediate = false);
+    void PushRemoteNotice(const std::string& kind, const std::string& message);
+    void PushRemoteConsoleLogs(const std::string& logsJsonArray);
     void SetRole(KeyMappingLanRole role);
     bool StartServer(unsigned short port, const std::string& pairCode,
         const std::string& serverId, const std::string& deviceName, std::string& error);
@@ -141,6 +149,36 @@ private:
     };
     std::mutex m_teamSyncProposalResultMutex;
     std::deque<TeamSyncProposalResult> m_teamSyncProposalResults;
+
+    struct PendingRemoteCommand {
+        unsigned int cmdId = 0;
+        std::string action;
+        std::string payloadJson;
+    };
+    std::atomic<unsigned int> m_nextRemoteCommandId{ 0 };
+    std::mutex m_remoteCommandQueueMutex;
+    std::deque<PendingRemoteCommand> m_remoteCommandQueue;
+
+    struct RemoteCommandAck {
+        std::string sourceId;
+        unsigned int cmdId = 0;
+        bool ok = false;
+        std::string code;
+        std::string message;
+    };
+    std::mutex m_remoteCommandAckMutex;
+    std::deque<RemoteCommandAck> m_remoteCommandAcks;
+
+    std::mutex m_telemetryMutex;
+    std::string m_captureTelemetry;
+    std::atomic<std::uint64_t> m_telemetryRevision{ 0 };
+    std::atomic<bool> m_telemetryImmediate{ false };
+
+    struct OutboundServerMessage {
+        std::string payload;
+    };
+    std::mutex m_serverOutboundMutex;
+    std::deque<OutboundServerMessage> m_serverOutboundQueue;
 
     std::mutex m_socketMutex;
     SOCKET m_listenSocket = INVALID_SOCKET;

@@ -1475,11 +1475,13 @@ static std::mutex g_killVoiceMutex;
 // 独立的短时播放锁：静音不等待 SAPI 合成；epoch 让已经排队的旧请求失效。
 static std::mutex g_killVoicePlaybackMutex;
 static std::atomic<bool> g_killVoicePlaybackEnabled{ false };
+static std::atomic<bool> g_lanServerMuteOverride{ false };
 static std::atomic<unsigned long long> g_killVoicePlaybackEpoch{ 0 };
 
 static void DnfSyncKillVoicePlaybackPolicy(const CString& iniPath)
 {
-    const bool enabled = !iniPath.IsEmpty() &&
+    const bool enabled = !g_lanServerMuteOverride.load(std::memory_order_acquire) &&
+        !iniPath.IsEmpty() &&
         ::GetPrivateProfileInt(KILL_DISPLAY_LAYOUT_SECTION, L"fxVoiceOn", 0, iniPath) == 1 &&
         ::GetPrivateProfileInt(KILL_DISPLAY_LAYOUT_SECTION, L"fxEnabled", 1, iniPath) == 1;
     std::lock_guard<std::mutex> lock(g_killVoicePlaybackMutex);
@@ -5179,6 +5181,9 @@ void CDNFGameCaptureDlg::UpdateHpBars()
                 g_roundHpPub.end[side] = m_roundLastHp[side];
             }
         }
+    }
+    if (m_keyMappingLanRole == KeyMappingLanRole::server) {
+        PushLanCaptureTelemetry(false);
     }
 }
 
@@ -9925,6 +9930,7 @@ void CDNFGameCaptureDlg::SetOcrStartupPendingUI(bool pending)
 
 void CDNFGameCaptureDlg::StartMonitoringAfterOcrReady()
 {
+    if (IsLanRemoteControllerMode()) return;
     if (m_bIsRunning) return;
 
     EnsureBackgroundTimersStarted();
@@ -10013,6 +10019,7 @@ void CDNFGameCaptureDlg::EnsureBackgroundTimersStarted()
 
 void CDNFGameCaptureDlg::BeginOcrServiceBootstrap()
 {
+    if (IsLanRemoteControllerMode()) return;
     if (m_bOcrStartPending.exchange(true)) {
         RequestOcrSupervisorWork();
         return;
@@ -10066,15 +10073,7 @@ LRESULT CDNFGameCaptureDlg::OnOcrStartResult(WPARAM wParam, LPARAM lParam)
 
     CString msg = L"❌ 未检测到 Umi-OCR 服务，已尝试自动启动但没有恢复成功。\r\n\r\n请手动打开软件同目录下的 Umi-OCR.exe，等待 OCR 服务启动完成后，再点击【开始监控】。\r\n\r\n为避免大X触发后 OCR 原文为空，本次不会继续监控。";
     AppLog(L"❌ [开始监控拦截] Umi-OCR 未运行或恢复失败，已取消启动监控。", RGB(255, 80, 80));
-    if (!IsWindowVisible() && m_pWebDlg) {
-        json reply; reply["action"] = "start_guard"; reply["success"] = false;
-        reply["message"] = std::string(CW2A(msg, CP_UTF8));
-        CString jsonStr = CA2W(reply.dump().c_str(), CP_UTF8);
-        m_pWebDlg->SendStateToWeb(jsonStr);
-    }
-    else {
-        ShowCenteredMsgBox(msg, L"Umi-OCR 未运行", MB_ICONWARNING);
-    }
+    NotifyStartGuardOrRemote(msg, L"Umi-OCR 未运行", "start_guard");
     BroadcastStateToWeb();
     return 0;
 }
@@ -12302,6 +12301,7 @@ void CDNFGameCaptureDlg::StartCaptureSwitchWorker()
                 m_captureSwitchQueue.pop_front();
             }
 
+            const bool hadEngine = (job.camera != nullptr || job.wgc != nullptr);
             delete job.camera;
             delete job.wgc;
 
@@ -12309,6 +12309,10 @@ void CDNFGameCaptureDlg::StartCaptureSwitchWorker()
             {
                 std::lock_guard<std::mutex> lock(m_captureSwitchMutex);
                 stopping = m_captureSwitchWorkerStopping;
+            }
+            if (!stopping && !job.notifyWhenDone && hadEngine) {
+                ::SetProcessWorkingSetSize(::GetCurrentProcess(),
+                    static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
             }
             if (!stopping && job.notifyWhenDone && ::IsWindow(job.notifyWindow)) {
                 ::PostMessage(job.notifyWindow, WM_CAPTURE_SOURCE_SWITCH_DONE,
@@ -13422,38 +13426,33 @@ bool CDNFGameCaptureDlg::IsCloudReverseSyncBlocked(
 
 void CDNFGameCaptureDlg::OnBnClickedStart()
 {
+    if (IsLanRemoteControllerMode()) {
+        bool currentlyMonitoring = false;
+        {
+            std::lock_guard<std::mutex> lock(m_lanRemoteTelemetryMutex);
+            currentlyMonitoring = m_lanRemoteTelemetry.valid && m_lanRemoteTelemetry.monitoring;
+        }
+        const bool desiredStart = !currentlyMonitoring;
+        SendLanRemoteControlCommand("cmd_monitor", json{ { "state", desiredStart } }, desiredStart);
+        BroadcastStateToWeb();
+        return;
+    }
     if (m_playerLibraryResetInFlight) {
-        DnfSendWebToast(m_pWebDlg, L"identity_error", L"正在清空本地选手库，请等待完成后再开始监控。");
+        NotifyStartGuardOrRemote(L"正在清空本地选手库，请等待完成后再开始监控。", L"无法开始监控", "identity_error");
         return;
     }
     if (!m_bIsRunning && RejectLocalMatchEditWhileRealtime()) return;
 
     if (m_cloudExpireTime == -1) {
         CString msg = L"正在与云端同步授权信息，请稍后...";
-        if (!IsWindowVisible() && m_pWebDlg) { // 如果隐藏了主窗口，就把报错发给网页
-            json reply; reply["action"] = "auth_result"; reply["success"] = false;
-            reply["message"] = std::string(CW2A(msg, CP_UTF8));
-            CString jsonStr = CA2W(reply.dump().c_str(), CP_UTF8);
-            m_pWebDlg->SendStateToWeb(jsonStr);
-        }
-        else {
-            ShowCenteredMsgBox(msg, L"安全校验", MB_ICONINFORMATION);
-        }
+        NotifyStartGuardOrRemote(msg, L"安全校验", "auth_result");
         BroadcastStateToWeb(); // 🚨 确保网页按钮状态立刻复位
         return;
     }
 
     if (!m_bIsAuthValid) {
         CString msg = L"❌ 您的授权无效或已过期，请检查卡密记录！";
-        if (!IsWindowVisible() && m_pWebDlg) { // 如果隐藏了主窗口，就把报错发给网页
-            json reply; reply["action"] = "auth_result"; reply["success"] = false;
-            reply["message"] = std::string(CW2A(msg, CP_UTF8));
-            CString jsonStr = CA2W(reply.dump().c_str(), CP_UTF8);
-            m_pWebDlg->SendStateToWeb(jsonStr);
-        }
-        else {
-            ShowCenteredMsgBox(msg, L"需要授权", MB_ICONWARNING);
-        }
+        NotifyStartGuardOrRemote(msg, L"需要授权", "auth_result");
         BroadcastStateToWeb(); // 🚨 确保网页按钮状态立刻复位
         return;
     }
@@ -13499,15 +13498,7 @@ void CDNFGameCaptureDlg::OnBnClickedStart()
             CString blockLog = L"[开始监控拦截] ";
             blockLog += msg;
             WriteMatchLog(blockLog);
-            if (!IsWindowVisible() && m_pWebDlg) {
-                json reply; reply["action"] = "start_guard"; reply["success"] = false;
-                reply["message"] = std::string(CW2A(msg, CP_UTF8));
-                CString jsonStr = CA2W(reply.dump().c_str(), CP_UTF8);
-                m_pWebDlg->SendStateToWeb(jsonStr);
-            }
-            else {
-                ShowCenteredMsgBox(msg, L"无法开始监控", MB_ICONWARNING);
-            }
+            NotifyStartGuardOrRemote(msg, L"无法开始监控", "start_guard");
             BroadcastStateToWeb();
             return;
         }
@@ -13516,7 +13507,7 @@ void CDNFGameCaptureDlg::OnBnClickedStart()
         if (!once) {
             if (m_bIsTrial && !m_bIsRunning) {
                 once = true;
-                if (IsWindowVisible()) { // 隐藏状态下不弹试用说明(网页上已经写了)
+                if (IsWindowVisible() && !m_lanExecutingRemoteCmd && !IsLanServerSilentCaptureActive()) { // 隐藏/静默状态下不弹试用说明(网页上已经写了)
                     CString trialMsg;
                     trialMsg.Format(L"【欢迎试用 DNF 击杀统计工具】\r\n\r\n您当前处于免费试用阶段,试用结束时间:\r\n%s\r\n\r\n点击确定后将开启监控功能。", (LPCTSTR)FormatTimeStamp(m_trialEnd));
                     ShowCenteredMsgBox(trialMsg, L"试用阶段", MB_ICONINFORMATION);
@@ -13540,6 +13531,7 @@ void CDNFGameCaptureDlg::OnBnClickedStart()
 
     else {
         m_bIsRunning = FALSE;
+        m_ocrMonitoringGeneration.fetch_add(1);
         KillTimer(1);
         KillTimer(3);
         ResetDeathXStableState();
@@ -13549,10 +13541,9 @@ void CDNFGameCaptureDlg::OnBnClickedStart()
         m_ocrRecoveryRequestId.fetch_add(1);
         m_bOcrRecoveryResultPosted.store(false, std::memory_order_release);
 
-        // ==========================================
-        // 【关键修复】：停止监控时，绝不能销毁 m_pWGC！
-        // 把它留着，让 Timer 6 继续给画面提供实时预览！
-        // ==========================================
+        // 停止监控时立即释放 10 帧历史回溯位图与 OCR 调试裁剪图；
+        // 若后台黑框预览窗处于隐藏状态，同时释放 WGC/采集卡与当前预览帧，打开预览或重新监控时再自动拉起。
+        ReleaseMonitoringBuffersOnStop();
 
         m_nBlankFrameCount = 0;
         m_bAlreadyPrompted = false;
@@ -13578,6 +13569,7 @@ LRESULT CDNFGameCaptureDlg::OnOcrServiceFail(WPARAM wParam, LPARAM lParam) {
         m_btnStart.SetWindowText(L"开始监控");
         m_status.SetWindowText(L"OCR已停止");
         m_ocrMonitoringGeneration.fetch_add(1);
+        ReleaseMonitoringBuffersOnStop();
     }
     m_bOcrHealthCheckPending = false;
     m_bOcrRecoveryPending = false;
@@ -13588,15 +13580,7 @@ LRESULT CDNFGameCaptureDlg::OnOcrServiceFail(WPARAM wParam, LPARAM lParam) {
     AppLog(L"❌ [Umi-OCR] 服务离线且自动恢复失败，已停止监控，避免继续产生 OCR 空结果。", RGB(255, 80, 80));
     WriteMatchLog(L"[Umi-OCR] 服务离线且自动恢复失败，已停止监控。" );
 
-    if (!IsWindowVisible() && m_pWebDlg) {
-        json reply; reply["action"] = "start_guard"; reply["success"] = false;
-        reply["message"] = std::string(CW2A(msg, CP_UTF8));
-        CString jsonStr = CA2W(reply.dump().c_str(), CP_UTF8);
-        m_pWebDlg->SendStateToWeb(jsonStr);
-    }
-    else {
-        ShowCenteredMsgBox(msg, L"Umi-OCR 服务异常", MB_ICONWARNING);
-    }
+    NotifyStartGuardOrRemote(msg, L"Umi-OCR 服务异常", "start_guard");
 
     BroadcastStateToWeb();
     return 0;
@@ -13859,6 +13843,94 @@ void CDNFGameCaptureDlg::ResetFrameHistory()
     m_historyIdx = 0;
 }
 
+void CDNFGameCaptureDlg::ClearOcrRecordBitmaps()
+{
+    bool hadRecords = false;
+    {
+        std::lock_guard<std::mutex> lk(m_ocrRecordMutex);
+        hadRecords = !m_ocrRecordsLeft.empty() || !m_ocrRecordsRight.empty();
+        for (auto& r : m_ocrRecordsLeft) {
+            if (r.hBmp) ::DeleteObject(r.hBmp);
+        }
+        for (auto& r : m_ocrRecordsRight) {
+            if (r.hBmp) ::DeleteObject(r.hBmp);
+        }
+        m_ocrRecordsLeft.clear();
+        m_ocrRecordsLeft.shrink_to_fit();
+        m_ocrRecordsRight.clear();
+        m_ocrRecordsRight.shrink_to_fit();
+        m_viewIndexLeft = -1;
+        m_viewIndexRight = -1;
+    }
+    if (hadRecords && GetSafeHwnd()) {
+        PostMessage(WM_UPDATE_OCR_DROPDOWNS, 1, 0);
+    }
+}
+
+void CDNFGameCaptureDlg::ReleaseMonitoringBuffersOnStop()
+{
+    bool freedHistory = false;
+    {
+        std::lock_guard<std::mutex> lock(g_bmpMutex);
+        for (int i = 0; i < MAX_HISTORY_FRAMES; i++) {
+            if (m_historyBmps[i]) {
+                freedHistory = true;
+                break;
+            }
+        }
+        if (freedHistory) {
+            ResetFrameHistory();
+        }
+    }
+    ClearOcrRecordBitmaps();
+
+    if (!m_bIsRunning && !IsWindowVisible()) {
+        ReleaseIdleCaptureResources();
+    }
+    else if (freedHistory) {
+        ::SetProcessWorkingSetSize(::GetCurrentProcess(),
+            static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    }
+}
+
+void CDNFGameCaptureDlg::ReleaseIdleCaptureResources()
+{
+    if (m_bIsRunning || IsWindowVisible()) return;
+    if (m_captureSwitchPending.load(std::memory_order_acquire)) return;
+
+    bool releasedAny = false;
+    if (m_pWGC) {
+        SafeDeleteWGC();
+        releasedAny = true;
+    }
+    if (m_pCamera) {
+        SafeDeleteCamera();
+        releasedAny = true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_bmpMutex);
+        for (int i = 0; i < MAX_HISTORY_FRAMES; i++) {
+            if (m_historyBmps[i]) {
+                ResetFrameHistory();
+                releasedAny = true;
+                break;
+            }
+        }
+        if (m_bmp) {
+            ::DeleteObject(m_bmp);
+            m_bmp = nullptr;
+            m_w = 0;
+            m_h = 0;
+            releasedAny = true;
+        }
+    }
+    if (releasedAny) {
+        ClearOcrRecordBitmaps();
+        ::SetProcessWorkingSetSize(::GetCurrentProcess(),
+            static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    }
+}
+
 bool CDNFGameCaptureDlg::TryAutoCropBlackBars(HBITMAP& hBmp, int& w, int& h, const wchar_t* sourceTag)
 {
     if (!hBmp || w <= 0 || h <= 0) return false;
@@ -14010,6 +14082,13 @@ void CDNFGameCaptureDlg::RequestBlackBarCropDetection(const CString& reason)
 // 手动测试与核心截图逻辑
 // ============================================================================
 void CDNFGameCaptureDlg::ManualTriggerKill(int killSide) {
+    if (IsLanRemoteControllerMode()) {
+        const KeyMappingLanStatusSnapshot status = m_keyMappingLanService.GetStatusSnapshot();
+        if (status.connected && status.remoteControlSupported) {
+            SendLanRemoteControlCommand("cmd_manual_kill", json{ { "side", killSide } }, false);
+        }
+        return;
+    }
     if (!m_bIsRunning || !m_bCanTrigger) return;
 
     Capture();
@@ -14046,6 +14125,7 @@ LRESULT CDNFGameCaptureDlg::OnWGCInitDone(WPARAM wParam, LPARAM lParam) {
 }
 
 void CDNFGameCaptureDlg::Capture() {
+    if (IsLanRemoteControllerMode()) return;
     if (m_captureSwitchPending.load(std::memory_order_acquire)) return;
     // ★ 如果既不是监控状态，主窗口也不可见，根本不需要画面，直接返回
     if (!m_bIsRunning && !IsWindowVisible())
@@ -15563,21 +15643,28 @@ void CDNFGameCaptureDlg::OnTimer(UINT_PTR nID) {
             m_editVisualLogs.SendMessage(WM_VSCROLL, SB_BOTTOM, 0);
         }
 
-        if (!pendingLogs.empty() && m_pWebDlg) {
+        if (!pendingLogs.empty()) {
             try {
-                json msg;
-                msg["action"] = "console_logs";
-                msg["logs"] = json::array();
+                json logsArray = json::array();
                 for (const auto& log : pendingLogs) {
                     CString colorText;
                     colorText.Format(L"#%02X%02X%02X", GetRValue(log.color), GetGValue(log.color), GetBValue(log.color));
                     json item;
                     item["text"] = std::string(CW2A(log.text, CP_UTF8));
                     item["color"] = std::string(CW2A(colorText, CP_UTF8));
-                    msg["logs"].push_back(item);
+                    logsArray.push_back(std::move(item));
                 }
-                CString jsonStr = CA2W(msg.dump().c_str(), CP_UTF8);
-                m_pWebDlg->SendStateToWeb(jsonStr);
+                if (m_pWebDlg) {
+                    json msg;
+                    msg["action"] = "console_logs";
+                    msg["logs"] = logsArray;
+                    CString jsonStr = CA2W(msg.dump().c_str(), CP_UTF8);
+                    m_pWebDlg->SendStateToWeb(jsonStr);
+                }
+                if (m_keyMappingLanRole == KeyMappingLanRole::server &&
+                    m_keyMappingLanService.GetStatusSnapshot().connected) {
+                    m_keyMappingLanService.PushRemoteConsoleLogs(logsArray.dump());
+                }
             }
             catch (...) {}
         }
@@ -15594,10 +15681,15 @@ void CDNFGameCaptureDlg::OnTimer(UINT_PTR nID) {
         }
 
         if (!m_bIsRunning) {
-            Capture();
-            if (m_bDeathXCalibrationMode && !m_captureSwitchPending.load(std::memory_order_acquire)) {
-                UpdateHpBars();
-                InvalidateRect(&m_previewRect, FALSE);
+            if (!IsWindowVisible()) {
+                ReleaseIdleCaptureResources();
+            }
+            else {
+                Capture();
+                if (m_bDeathXCalibrationMode && !m_captureSwitchPending.load(std::memory_order_acquire)) {
+                    UpdateHpBars();
+                    InvalidateRect(&m_previewRect, FALSE);
+                }
             }
         }
     }
@@ -17297,6 +17389,7 @@ void CDNFGameCaptureDlg::QueuePlayerIdentityCommand(json command,
         m_ocrStartRequestId.fetch_add(1);
         SetOcrStartupPendingUI(false);
         m_btnStart.SetWindowText(L"开始监控");
+        ReleaseMonitoringBuffersOnStop();
         m_playerLibraryResetInFlight = true;
         ++m_aliasAutoSyncGeneration;
         ++m_aliasManualSyncGeneration;
@@ -19935,28 +20028,41 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
             PostMessage(WM_UPDATE_ALL_UI, 0, 0);
         }
         else if (action == "cmd_swap") {
-            m_chkFlip.SetCheck(m_chkFlip.GetCheck() == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED);
-            OnBnClickedFlip();
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_swap", json::object(), false);
+            }
+            else {
+                m_chkFlip.SetCheck(m_chkFlip.GetCheck() == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED);
+                OnBnClickedFlip();
+            }
         }
         else if (action == "cmd_monitor") {
             bool state = j["state"].get<bool>();
-            if ((m_bIsRunning == TRUE) != state) { // 🚨 加上 == TRUE，解决 BOOL 和 bool 混合不安全的警告
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_monitor", json{ { "state", state } }, state);
+            }
+            else if ((m_bIsRunning == TRUE) != state) { // 🚨 加上 == TRUE，解决 BOOL 和 bool 混合不安全的警告
                 OnBnClickedStart();
             }
         }
         else if (action == "cmd_set_death_algorithm") {
             int algo = j["value"].get<int>();
             if (algo < 0 || algo > 1) algo = 0;
-            m_nDeathAlgorithmChoice = algo;
-            if (m_cmbDeathAlgorithm.m_hWnd) m_cmbDeathAlgorithm.SetCurSel(m_nDeathAlgorithmChoice);
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_set_death_algorithm", json{ { "value", algo } }, false);
+            }
+            else {
+                m_nDeathAlgorithmChoice = algo;
+                if (m_cmbDeathAlgorithm.m_hWnd) m_cmbDeathAlgorithm.SetCurSel(m_nDeathAlgorithmChoice);
 
-            CString val;
-            val.Format(L"%d", m_nDeathAlgorithmChoice);
-            WritePrivateProfileString(L"Settings", L"DeathXAlgorithm", val, m_iniPath);
+                CString val;
+                val.Format(L"%d", m_nDeathAlgorithmChoice);
+                WritePrivateProfileString(L"Settings", L"DeathXAlgorithm", val, m_iniPath);
 
-            CString names[] = { L"大X颜色个数判断", L"打补丁红蓝判断" };
-            AppLog(L"⚙️ [设置] 死亡X算法已切换为: " + names[m_nDeathAlgorithmChoice], RGB(0, 255, 255));
-            BroadcastStateToWeb();
+                CString names[] = { L"大X颜色个数判断", L"打补丁红蓝判断" };
+                AppLog(L"⚙️ [设置] 死亡X算法已切换为: " + names[m_nDeathAlgorithmChoice], RGB(0, 255, 255));
+                BroadcastStateToWeb();
+            }
         }
         else if (action == "cmd_set_output_seat_label") {
             MarkMatchMutation(L"修改选人顺序输出", L"Web");
@@ -19987,28 +20093,38 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
         }
         else if (action == "cmd_set_same_pick_45") {
             const bool enabled = j.value("enabled", false);
-            {
-                std::lock_guard<std::mutex> dataLock(m_dataMutex);
-                m_bSamePick45 = enabled;
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_set_same_pick_45", json{ { "enabled", enabled } }, false);
             }
-            ::WritePrivateProfileString(L"Settings", L"SamePick45", enabled ? L"1" : L"0", m_iniPath);
-            WriteScoreToFile();
-            AppLog(enabled ? L"🎯 [选人顺序] 红队后选时 4、5 选改为同选。" : L"🎯 [选人顺序] 已恢复 4 选、5 选编号。",
-                RGB(255, 210, 106));
-            BroadcastStateToWeb();
+            else {
+                {
+                    std::lock_guard<std::mutex> dataLock(m_dataMutex);
+                    m_bSamePick45 = enabled;
+                }
+                ::WritePrivateProfileString(L"Settings", L"SamePick45", enabled ? L"1" : L"0", m_iniPath);
+                WriteScoreToFile();
+                AppLog(enabled ? L"🎯 [选人顺序] 红队后选时 4、5 选改为同选。" : L"🎯 [选人顺序] 已恢复 4 选、5 选编号。",
+                    RGB(255, 210, 106));
+                BroadcastStateToWeb();
+            }
         }
         else if (action == "cmd_set_red_pick_mode") {
-            MarkMatchMutation(L"修改选人顺序", L"Web");
             std::string mode = j.value("mode", "first");
-            const bool redPickFirst = (mode != "second");
-            {
-                std::lock_guard<std::mutex> dataLock(m_dataMutex);
-                m_bRedPickFirst = redPickFirst;
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_set_red_pick_mode", json{ { "mode", mode } }, false);
             }
-            ::WritePrivateProfileString(L"Settings", L"RedPickFirst", redPickFirst ? L"1" : L"0", m_iniPath);
-            WriteScoreToFile();
-            AppLog(redPickFirst ? L"🎯 [选人顺序] 红队先选，编号已切换为 x/1/4/6。" : L"🎯 [选人顺序] 红队后选，编号已切换为 h/2/4/5。", RGB(255, 210, 106));
-            BroadcastStateToWeb();
+            else {
+                MarkMatchMutation(L"修改选人顺序", L"Web");
+                const bool redPickFirst = (mode != "second");
+                {
+                    std::lock_guard<std::mutex> dataLock(m_dataMutex);
+                    m_bRedPickFirst = redPickFirst;
+                }
+                ::WritePrivateProfileString(L"Settings", L"RedPickFirst", redPickFirst ? L"1" : L"0", m_iniPath);
+                WriteScoreToFile();
+                AppLog(redPickFirst ? L"🎯 [选人顺序] 红队先选，编号已切换为 x/1/4/6。" : L"🎯 [选人顺序] 红队后选，编号已切换为 h/2/4/5。", RGB(255, 210, 106));
+                BroadcastStateToWeb();
+            }
         }
         else if (action == "cmd_set_scoreboard_text_styles") {
             if (j.contains("styles") && j["styles"].is_object()) {
@@ -20097,30 +20213,38 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
             if (requestedPort >= 1024 && requestedPort <= 65535) {
                 m_keyMappingLanPort = static_cast<unsigned short>(requestedPort);
             }
-            CString ignored;
-            SetKeyMappingEnabled(true, ignored);
+            m_keyMappingLanService.SetTeamSyncClientWriteAllowed(m_teamSyncAllowClientWrite);
             std::string error;
             const bool started = m_keyMappingLanService.StartServer(
                 m_keyMappingLanPort,
                 std::string(CW2A(m_keyMappingLanPairCode, CP_UTF8)),
                 std::string(CW2A(m_keyMappingLanServerId, CP_UTF8)),
                 std::string(CW2A(GetKeyMappingLanDeviceName(), CP_UTF8)), error);
-            SaveKeyMappingSettings();
             SaveKeyMappingLanSettings();
             if (!started) {
                 CString message = CA2W(error.c_str(), CP_UTF8);
-                DnfSendWebToast(m_pWebDlg, L"key_mapping_error", L"启动局域网服务器失败：" + message);
-                CString disableError;
-                SetKeyMappingEnabled(false, disableError);
+                DnfSendWebToast(m_pWebDlg, L"key_mapping_error", L"启动双机采集服务器失败：" + message);
+            }
+            else {
+                ApplyLanServerSilentVoicePolicy();
+                PushLanCaptureTelemetry(true);
             }
             BroadcastStateToWeb();
         }
         else if (action == "cmd_stop_key_lan_server") {
             m_keyMappingLanService.StopNetwork();
             ClearTeamSyncState();
-            CString ignored;
-            SetKeyMappingEnabled(false, ignored);
-            SaveKeyMappingSettings();
+            ApplyLanServerSilentVoicePolicy();
+            BroadcastStateToWeb();
+        }
+        else if (action == "cmd_set_lan_server_silent_mode") {
+            m_lanServerSilentMode = j.value("enabled", true);
+            SaveKeyMappingLanSettings();
+            ApplyLanServerSilentVoicePolicy();
+            AppLog(m_lanServerSilentMode
+                ? L"🔇 [双机协同] 采集端静默模式已开启（隐藏本机展示窗并静音，告警转发到控制端）。"
+                : L"🔊 [双机协同] 采集端静默模式已关闭。",
+                RGB(0, 220, 255));
             BroadcastStateToWeb();
         }
         else if (action == "cmd_discover_key_lan_servers") {
@@ -20155,34 +20279,29 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
                 DnfSendWebToast(m_pWebDlg, L"key_mapping_error", L"请输入服务器 IP 和 4 位配对码。");
                 BroadcastStateToWeb();
             }
-            else if (!IsRunningAsAdmin()) {
-                CString ignored;
-                SetKeyMappingEnabled(false, ignored);
-                SaveKeyMappingSettings();
-                NotifyKeyMappingAdminRequired(L"客户端需要读取 DNF 按键，请先以管理员身份重启软件。\n当前配置会先保存。 ");
-                BroadcastStateToWeb();
-            }
             else {
-                CString hookError;
-                if (!SetKeyMappingEnabled(true, hookError)) {
-                    DnfSendWebToast(m_pWebDlg, L"key_mapping_error", hookError);
+                StopLocalCaptureAndOcrForClientMode();
+                // 客户端默认为操控端：自动开启接收与上传，以服务器为权威数据源。
+                if (!m_teamSyncAutoReceive) {
+                    m_teamSyncAutoReceive = true;
+                    m_keyMappingLanService.SetTeamSyncSubscribed(true);
                 }
-                else {
-                    m_keyMappingLanServerAddress = address;
-                    m_keyMappingLanClientPairCode = pairCode;
-                    SaveKeyMappingLanSettings();
-                    std::string error;
-                    const bool started = m_keyMappingLanService.StartClient(
-                        std::string(CW2A(address, CP_UTF8)), m_keyMappingLanPort,
-                        std::string(CW2A(pairCode, CP_UTF8)),
-                        std::string(CW2A(m_keyMappingLanDeviceId, CP_UTF8)),
-                        std::string(CW2A(GetKeyMappingLanDeviceName(), CP_UTF8)), error);
-                    SaveKeyMappingSettings();
-                    SaveKeyMappingLanSettings();
-                    if (!started) {
-                        CString message = CA2W(error.c_str(), CP_UTF8);
-                        DnfSendWebToast(m_pWebDlg, L"key_mapping_error", L"连接局域网服务器失败：" + message);
-                    }
+                if (!m_teamSyncAutoSend) {
+                    m_teamSyncAutoSend = true;
+                    m_keyMappingLanService.SetTeamSyncAutoSend(true);
+                }
+                m_keyMappingLanServerAddress = address;
+                m_keyMappingLanClientPairCode = pairCode;
+                SaveKeyMappingLanSettings();
+                std::string error;
+                const bool started = m_keyMappingLanService.StartClient(
+                    std::string(CW2A(address, CP_UTF8)), m_keyMappingLanPort,
+                    std::string(CW2A(pairCode, CP_UTF8)),
+                    std::string(CW2A(m_keyMappingLanDeviceId, CP_UTF8)),
+                    std::string(CW2A(GetKeyMappingLanDeviceName(), CP_UTF8)), error);
+                if (!started) {
+                    CString message = CA2W(error.c_str(), CP_UTF8);
+                    DnfSendWebToast(m_pWebDlg, L"key_mapping_error", L"连接双机采集服务器失败：" + message);
                 }
                 BroadcastStateToWeb();
             }
@@ -20190,6 +20309,7 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
         else if (action == "cmd_disconnect_key_lan") {
             m_keyMappingLanService.StopNetwork();
             ClearTeamSyncState();
+            ClearLanRemoteTelemetry();
             m_teamSyncLastAutoRevision = 0;
             CString ignored;
             SetKeyMappingEnabled(false, ignored);
@@ -20414,6 +20534,10 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
         }
         else if (action == "cmd_scene_reset") {
             DnfRequestSceneReset(DnfJBool(j, "drought", false), DnfJBool(j, "history", false));
+            if (m_keyMappingLanRole == KeyMappingLanRole::server) {
+                RecordLanSceneSyncOp("sceneReset");
+                BroadcastStateToWeb();
+            }
         }
         else if (action == "cmd_scene_edit") {
             // 主播工具 → 情景状态：手动修改场景规则用的比赛记录（所有展示窗口各执行一次）
@@ -20909,7 +21033,12 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
         // 🚨【新增】：处理网页发来的“专业模式”隐藏/显示指令
         else if (action == "cmd_toggle_mfc") {
             bool bShow = j["show"].get<bool>();
-            if (bShow) {
+            if (IsLanRemoteControllerMode() && bShow) {
+                ShowWindow(SW_HIDE);
+                DnfSendWebToast(m_pWebDlg, L"start_guard",
+                    L"当前为双机客户端（操控端），已禁用本地画面采集与专业校准；请在服务器端（游戏机）进行画面采集与校准。");
+            }
+            else if (bShow) {
                 ShowWindow(SW_SHOW);          // 显示主窗口
                 SetForegroundWindow();        // 提到最前面
             }
@@ -20996,68 +21125,98 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
         }
         else if (action == "cmd_undo_event") {
             int eventId = j["id"].get<int>();
-            // 先通知展示窗口：下一次战绩变化是撤销 / 恢复，静默修正情景数据，不当作击杀播放
-            // 附带这条记录的凶手 / 死者：撤销中间某一条时，展示窗口删的是这一条而不是凶手最近的一条
-            {
-                json rewriteOp{ { "op", "statsRewrite" } };
-                std::lock_guard<std::mutex> lock(m_dataMutex);
-                for (const auto& ev : m_recentEvents) {
-                    if (ev.id != eventId) continue;
-                    rewriteOp["killer"] = std::string(CW2A(ev.killer, CP_UTF8));
-                    rewriteOp["victim"] = std::string(CW2A(ev.dead, CP_UTF8));
-                    break;
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_undo_event", json{ { "id", eventId } }, false);
+            }
+            else {
+                std::string killerUtf8;
+                std::string victimUtf8;
+                // 先通知展示窗口：下一次战绩变化是撤销 / 恢复，静默修正情景数据，不当作击杀播放
+                // 附带这条记录的凶手 / 死者：撤销中间某一条时，展示窗口删的是这一条而不是凶手最近的一条
+                {
+                    json rewriteOp{ { "op", "statsRewrite" } };
+                    std::lock_guard<std::mutex> lock(m_dataMutex);
+                    for (const auto& ev : m_recentEvents) {
+                        if (ev.id != eventId) continue;
+                        killerUtf8 = std::string(CW2A(ev.killer, CP_UTF8));
+                        victimUtf8 = std::string(CW2A(ev.dead, CP_UTF8));
+                        rewriteOp["killer"] = killerUtf8;
+                        rewriteOp["victim"] = victimUtf8;
+                        break;
+                    }
+                    DnfRequestSceneEdit(json::array({ rewriteOp }));
                 }
-                DnfRequestSceneEdit(json::array({ rewriteOp }));
+                bool ok = ToggleReviewEvent(eventId);
+                if (ok) {
+                    RecordLanSceneSyncOp("statsRewrite", killerUtf8, victimUtf8);
+                }
+                else {
+                    DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
+                    AppLog(L"⚠️ [复盘操作] 事件不存在或当前状态不可操作。", RGB(255, 180, 0));
+                }
+                PostMessage(WM_UPDATE_ALL_UI, 0, 0);
             }
-            bool ok = ToggleReviewEvent(eventId);
-            if (!ok) {
-                DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
-                AppLog(L"⚠️ [复盘操作] 事件不存在或当前状态不可操作。", RGB(255, 180, 0));
-            }
-            PostMessage(WM_UPDATE_ALL_UI, 0, 0);
         }
         else if (action == "cmd_match_history_undo") {
-            CString error;
-            DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewrite" } } }));
-            if (!UndoMatchHistory(error)) {
-                if (error.IsEmpty() || error.Find(L"已撤销") < 0)
-                    DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
-                DnfSendWebToast(m_pWebDlg, L"match_history_error",
-                    error.IsEmpty() ? L"没有可以撤销的场上操作。" : error);
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_match_history_undo", json::object(), false);
             }
             else {
-                AppLog(L"↩️ [操作历史] 已撤销上一条场上操作。", RGB(255, 210, 80));
+                CString error;
+                DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewrite" } } }));
+                if (!UndoMatchHistory(error)) {
+                    if (error.IsEmpty() || error.Find(L"已撤销") < 0)
+                        DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
+                    DnfSendWebToast(m_pWebDlg, L"match_history_error",
+                        error.IsEmpty() ? L"没有可以撤销的场上操作。" : error);
+                }
+                else {
+                    RecordLanSceneSyncOp("statsRewrite");
+                    AppLog(L"↩️ [操作历史] 已撤销上一条场上操作。", RGB(255, 210, 80));
+                }
+                BroadcastStateToWeb();
             }
-            BroadcastStateToWeb();
         }
         else if (action == "cmd_match_history_redo") {
-            CString error;
-            DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewrite" } } }));
-            if (!RedoMatchHistory(error)) {
-                if (error.IsEmpty() || error.Find(L"已重做") < 0)
-                    DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
-                DnfSendWebToast(m_pWebDlg, L"match_history_error",
-                    error.IsEmpty() ? L"没有可以重做的场上操作。" : error);
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_match_history_redo", json::object(), false);
             }
             else {
-                AppLog(L"↪️ [操作历史] 已重做下一条场上操作。", RGB(0, 220, 255));
+                CString error;
+                DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewrite" } } }));
+                if (!RedoMatchHistory(error)) {
+                    if (error.IsEmpty() || error.Find(L"已重做") < 0)
+                        DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
+                    DnfSendWebToast(m_pWebDlg, L"match_history_error",
+                        error.IsEmpty() ? L"没有可以重做的场上操作。" : error);
+                }
+                else {
+                    RecordLanSceneSyncOp("statsRewrite");
+                    AppLog(L"↪️ [操作历史] 已重做下一条场上操作。", RGB(0, 220, 255));
+                }
+                BroadcastStateToWeb();
             }
-            BroadcastStateToWeb();
         }
         else if (action == "cmd_match_history_restore") {
             const std::uint64_t entryId = j.value("id", std::uint64_t{ 0 });
-            CString error;
-            DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewrite" } } }));
-            if (entryId == 0 || !RestoreMatchHistoryToEntry(entryId, error)) {
-                if (error.IsEmpty() || error.Find(L"保存失败") < 0)
-                    DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
-                DnfSendWebToast(m_pWebDlg, L"match_history_error",
-                    error.IsEmpty() ? L"选中的操作记录已不存在。" : error);
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_match_history_restore", json{ { "id", entryId } }, false);
             }
             else {
-                AppLog(L"↩️ [操作历史] 已回溯到选中的操作。", RGB(105, 226, 170));
+                CString error;
+                DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewrite" } } }));
+                if (entryId == 0 || !RestoreMatchHistoryToEntry(entryId, error)) {
+                    if (error.IsEmpty() || error.Find(L"保存失败") < 0)
+                        DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
+                    DnfSendWebToast(m_pWebDlg, L"match_history_error",
+                        error.IsEmpty() ? L"选中的操作记录已不存在。" : error);
+                }
+                else {
+                    RecordLanSceneSyncOp("statsRewrite");
+                    AppLog(L"↩️ [操作历史] 已回溯到选中的操作。", RGB(105, 226, 170));
+                }
+                BroadcastStateToWeb();
             }
-            BroadcastStateToWeb();
         }
         else if (action == "cmd_set_match_history_max_steps") {
             CString error;
@@ -21069,33 +21228,39 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
         }
         else if (action == "cmd_reset_stats") {
             const bool clearPlayers = j.value("clearPlayers", false);
-            MarkMatchMutation(clearPlayers ? L"手动清空选手" : L"手动重置战绩", L"本机");
-            {
-                std::lock_guard<std::mutex> dataLock(m_dataMutex);
-                m_totalScoreRed = 0;
-                m_totalScoreBlue = 0;
-                m_recentEvents.clear();
-                ResetMatchCooldownState(L"Web重置");
-                m_bRedPickFirst = false;
-                ::WritePrivateProfileString(L"Settings", L"RedPickFirst", L"0", m_iniPath);
-                for (int i = 0; i < 8; i++) {
-                    if (clearPlayers) {
-                        m_players[i].name.Empty();
-                        m_players[i].aliases.clear();
-                        m_players[i].team = (i < 4) ? 0 : 1;
-                    }
-                    m_players[i].kills = 0;
-                    m_players[i].deaths = 0;
-                    m_players[i].currentStreak = 0;
-                    m_players[i].akCount = 0;
-                }
+            if (IsLanRemoteControllerMode()) {
+                SendLanRemoteControlCommand("cmd_reset_stats", json{ { "clearPlayers", clearPlayers } }, false);
             }
-            if (m_editVisualLogs.m_hWnd) m_editVisualLogs.SetWindowText(L"");
-            NotifyIdentityRoundReset(clearPlayers ? L"Web端清空场上数据/重置战绩/清空复盘事件" : L"Web端重置战绩/清空复盘事件");
-            // 重置战绩 = 新开一轮比赛：所有展示窗口的情景数据（击杀记录 / 一血 / 复仇 / 存活 / 连续没人头 / 冷却）全部清空
-            DnfRequestSceneEdit(json::array({ json{ { "op", "full" } } }));
-            m_status.SetWindowText(clearPlayers ? L"场上数据已清空！" : L"战绩已归零！");
-            PostMessage(WM_UPDATE_ALL_UI, 0, 0);
+            else {
+                MarkMatchMutation(clearPlayers ? L"手动清空选手" : L"手动重置战绩", L"本机");
+                {
+                    std::lock_guard<std::mutex> dataLock(m_dataMutex);
+                    m_totalScoreRed = 0;
+                    m_totalScoreBlue = 0;
+                    m_recentEvents.clear();
+                    ResetMatchCooldownState(L"Web重置");
+                    m_bRedPickFirst = false;
+                    ::WritePrivateProfileString(L"Settings", L"RedPickFirst", L"0", m_iniPath);
+                    for (int i = 0; i < 8; i++) {
+                        if (clearPlayers) {
+                            m_players[i].name.Empty();
+                            m_players[i].aliases.clear();
+                            m_players[i].team = (i < 4) ? 0 : 1;
+                        }
+                        m_players[i].kills = 0;
+                        m_players[i].deaths = 0;
+                        m_players[i].currentStreak = 0;
+                        m_players[i].akCount = 0;
+                    }
+                }
+                if (m_editVisualLogs.m_hWnd) m_editVisualLogs.SetWindowText(L"");
+                NotifyIdentityRoundReset(clearPlayers ? L"Web端清空场上数据/重置战绩/清空复盘事件" : L"Web端重置战绩/清空复盘事件");
+                // 重置战绩 = 新开一轮比赛：所有展示窗口的情景数据（击杀记录 / 一血 / 复仇 / 存活 / 连续没人头 / 冷却）全部清空
+                DnfRequestSceneEdit(json::array({ json{ { "op", "full" } } }));
+                RecordLanSceneSyncOp("full");
+                m_status.SetWindowText(clearPlayers ? L"场上数据已清空！" : L"战绩已归零！");
+                PostMessage(WM_UPDATE_ALL_UI, 0, 0);
+            }
         }
     }
     // 🚨 增加了显式报错：如果解析出错，直接弹窗告诉你到底哪里写错了！
@@ -21204,25 +21369,49 @@ json CDNFGameCaptureDlg::DnfBuildKillDisplayStateJson()
     data["sceneEdit"] = DnfSceneEditSnapshot();
     {
         json hp;
-        hp["left"] = m_bIsRunning ? m_hpPercent[0].load() : -1;
-        hp["right"] = m_bIsRunning ? m_hpPercent[1].load() : -1;
-        DnfRoundHpPublic r;
-        {
-            std::lock_guard<std::mutex> pub(g_roundHpPubMutex);
-            r = g_roundHpPub;
-        }
         const DWORD now = ::GetTickCount();
-        json roundJson;
-        roundJson["no"] = r.no;
-        roundJson["active"] = r.active;
-        roundJson["start"] = { r.start[0], r.start[1] };
-        roundJson["end"] = { r.end[0], r.end[1] };
-        roundJson["min"] = { r.low[0], r.low[1] };
-        roundJson["winner"] = r.winner;
-        roundJson["startAgoMs"] = r.no > 0 ? (long long)(now - r.startTick) : -1;
-        roundJson["endAgoMs"] = (r.no > 0 && r.endTick != 0) ? (long long)(now - r.endTick) : -1;
-        roundJson["durationMs"] = r.no > 0 ? (long long)((r.endTick != 0 && !r.active ? r.endTick : now) - r.startTick) : -1;
-        hp["round"] = roundJson;
+        if (IsLanRemoteControllerMode()) {
+            LanRemoteTelemetryState remote;
+            {
+                std::lock_guard<std::mutex> lock(m_lanRemoteTelemetryMutex);
+                remote = m_lanRemoteTelemetry;
+            }
+            const bool lanConnected = m_keyMappingLanService.GetStatusSnapshot().connected;
+            const bool activeRemote = lanConnected && remote.valid && remote.monitoring;
+            hp["left"] = activeRemote ? remote.hpLeft : -1;
+            hp["right"] = activeRemote ? remote.hpRight : -1;
+            json roundJson;
+            roundJson["no"] = activeRemote ? remote.roundNo : 0;
+            roundJson["active"] = activeRemote && remote.roundActive;
+            roundJson["start"] = { activeRemote ? remote.roundStart[0] : -1, activeRemote ? remote.roundStart[1] : -1 };
+            roundJson["end"] = { activeRemote ? remote.roundEnd[0] : -1, activeRemote ? remote.roundEnd[1] : -1 };
+            roundJson["min"] = { activeRemote ? remote.roundLow[0] : -1, activeRemote ? remote.roundLow[1] : -1 };
+            roundJson["winner"] = activeRemote ? remote.roundWinner : -1;
+            roundJson["startAgoMs"] = (activeRemote && remote.roundNo > 0) ? (long long)(now - remote.roundStartTick) : -1;
+            roundJson["endAgoMs"] = (activeRemote && remote.roundNo > 0 && remote.roundEndTick != 0) ? (long long)(now - remote.roundEndTick) : -1;
+            roundJson["durationMs"] = (activeRemote && remote.roundNo > 0) ? (long long)((remote.roundEndTick != 0 && !remote.roundActive ? remote.roundEndTick : now) - remote.roundStartTick) : -1;
+            hp["round"] = roundJson;
+        }
+        else {
+            hp["left"] = m_bIsRunning ? m_hpPercent[0].load() : -1;
+            hp["right"] = m_bIsRunning ? m_hpPercent[1].load() : -1;
+            DnfRoundHpPublic r;
+            {
+                std::lock_guard<std::mutex> pub(g_roundHpPubMutex);
+                r = g_roundHpPub;
+            }
+            json roundJson;
+            roundJson["no"] = r.no;
+            roundJson["active"] = r.active;
+            roundJson["start"] = { r.start[0], r.start[1] };
+            roundJson["end"] = { r.end[0], r.end[1] };
+            roundJson["min"] = { r.low[0], r.low[1] };
+            roundJson["winner"] = r.winner;
+            roundJson["startAgoMs"] = r.no > 0 ? (long long)(now - r.startTick) : -1;
+            roundJson["endAgoMs"] = (r.no > 0 && r.endTick != 0) ? (long long)(now - r.endTick) : -1;
+            roundJson["durationMs"] = r.no > 0 ? (long long)((r.endTick != 0 && !r.active ? r.endTick : now) - r.startTick) : -1;
+            hp["round"] = roundJson;
+        }
         data["hp"] = hp;
     }
     return data;
@@ -21235,14 +21424,31 @@ json CDNFGameCaptureDlg::DnfBuildSharedWebStateJson()
     data["blueScore"] = matchSnapshot.value("blueScore", 0);
     data["redScore"] = matchSnapshot.value("redScore", 0);
 
-    data["isMonitoring"] = (m_bIsRunning == TRUE);
-    data["hpLeft"] = m_bIsRunning ? m_hpPercent[0].load() : -1;
-    data["hpRight"] = m_bIsRunning ? m_hpPercent[1].load() : -1;
-    data["isStartPending"] = (m_bOcrStartPending.load() == true);
+    LanRemoteTelemetryState remoteTelemetry;
+    const bool isLanClientMode = IsLanRemoteControllerMode();
+    const bool lanConnected = m_keyMappingLanService.GetStatusSnapshot().connected;
+    if (isLanClientMode) {
+        std::lock_guard<std::mutex> lock(m_lanRemoteTelemetryMutex);
+        remoteTelemetry = m_lanRemoteTelemetry;
+    }
+    const bool useRemoteTelemetry = isLanClientMode && lanConnected && remoteTelemetry.valid;
+
+    data["isMonitoring"] = isLanClientMode
+        ? (useRemoteTelemetry && remoteTelemetry.monitoring)
+        : (m_bIsRunning == TRUE);
+    data["hpLeft"] = isLanClientMode
+        ? ((useRemoteTelemetry && remoteTelemetry.monitoring) ? remoteTelemetry.hpLeft : -1)
+        : (m_bIsRunning ? m_hpPercent[0].load() : -1);
+    data["hpRight"] = isLanClientMode
+        ? ((useRemoteTelemetry && remoteTelemetry.monitoring) ? remoteTelemetry.hpRight : -1)
+        : (m_bIsRunning ? m_hpPercent[1].load() : -1);
+    data["isStartPending"] = isLanClientMode
+        ? (useRemoteTelemetry && remoteTelemetry.startPending && !remoteTelemetry.monitoring)
+        : (m_bOcrStartPending.load() == true);
     data["startupReady"] = m_startupReady.load(std::memory_order_acquire);
     data["isFlipped"] = (m_bFlipSides == true);
-    data["isMfcVisible"] = (IsWindowVisible() == TRUE);
-    data["deathXAlgorithm"] = m_nDeathAlgorithmChoice;
+    data["isMfcVisible"] = isLanClientMode ? false : (IsWindowVisible() == TRUE);
+    data["deathXAlgorithm"] = useRemoteTelemetry ? remoteTelemetry.deathAlgorithm : m_nDeathAlgorithmChoice;
     data["outputSeatLabelToKillFile"] = m_bOutputSeatLabelToKillFile;
     data["preferLocalAliases"] = m_bPreferLocalAliasesOnSync;
     data["redPickMode"] = m_bRedPickFirst ? "first" : "second";
@@ -21405,7 +21611,7 @@ json CDNFGameCaptureDlg::DnfBuildSharedWebStateJson()
     if (!cachedPatchDir.IsEmpty()) {
         deathPatchInstalled = DnfFileExists(DnfJoinPath(cachedPatchDir, DEATH_X_PATCH_FILE_NAME));
     }
-    data["deathPatchInstalled"] = deathPatchInstalled;
+    data["deathPatchInstalled"] = useRemoteTelemetry ? remoteTelemetry.deathPatchInstalled : deathPatchInstalled;
 
     data["isAuthValid"] = (m_bIsAuthValid == true);
     CString expStr = L"";
@@ -21425,7 +21631,10 @@ json CDNFGameCaptureDlg::DnfBuildSharedWebStateJson()
 
     data["players"] = std::move(matchSnapshot["players"]);
     data["recentEvents"] = std::move(matchSnapshot["recentEvents"]);
-    data["matchHistory"] = BuildMatchHistoryStateJson();
+    data["matchHistory"] = (useRemoteTelemetry && remoteTelemetry.matchHistory.is_object() &&
+        remoteTelemetry.matchHistory.contains("entries"))
+        ? remoteTelemetry.matchHistory
+        : BuildMatchHistoryStateJson();
     if (matchSnapshot.contains("fullAliasDB")) data["fullAliasDB"] = std::move(matchSnapshot["fullAliasDB"]);
 
     return data;
@@ -21645,10 +21854,13 @@ void CDNFGameCaptureDlg::BroadcastStateToWeb()
     ApplyRealtimeEditingLock();
     ObserveMatchHistoryState();
     try {
-        m_keyMappingLanService.SetTeamSyncSnapshot(BuildTeamSyncSnapshotPayload());
+        m_keyMappingLanService.SetTeamSyncSnapshot(BuildLanTeamSyncSnapshotPayload());
     }
     catch (...) {
         m_keyMappingLanService.SetTeamSyncSnapshot("");
+    }
+    if (m_keyMappingLanRole == KeyMappingLanRole::server) {
+        PushLanCaptureTelemetry(true);
     }
 
     if (m_pWebDlg == nullptr) return;
@@ -21840,12 +22052,30 @@ json CDNFGameCaptureDlg::BuildKeyMappingSettingsJson()
     lan["teamSyncSupported"] = lanStatus.teamSyncSupported;
     lan["teamSyncPushSupported"] = lanStatus.teamSyncPushSupported;
     lan["teamSyncBidirectionalSupported"] = lanStatus.teamSyncBidirectionalSupported;
+    lan["remoteControlSupported"] = lanStatus.remoteControlSupported;
     lan["teamSyncSubscribed"] = lanStatus.teamSyncSubscribed;
     lan["teamSyncClientWriteAllowed"] = lanStatus.teamSyncClientWriteAllowed;
     lan["teamSyncAutoReceive"] = m_teamSyncAutoReceive;
     lan["teamSyncAllowClientWrite"] = m_teamSyncAllowClientWrite;
     lan["teamSyncAutoSend"] = m_teamSyncAutoSend;
+    lan["serverSilentMode"] = m_lanServerSilentMode;
     lan["teamSyncLastAutoResult"] = DnfJsonUtf8(m_teamSyncLastAutoResult);
+    {
+        LanRemoteTelemetryState remote;
+        {
+            std::lock_guard<std::mutex> lock(m_lanRemoteTelemetryMutex);
+            remote = m_lanRemoteTelemetry;
+        }
+        const bool activeRemote = m_keyMappingLanRole == KeyMappingLanRole::client &&
+            lanStatus.connected && remote.valid;
+        lan["remoteTelemetryValid"] = activeRemote;
+        lan["remoteMonitoring"] = activeRemote && remote.monitoring;
+        lan["remoteStartPending"] = activeRemote && remote.startPending;
+        lan["remoteOcrReady"] = activeRemote && remote.ocrReady;
+        lan["remoteWindowFound"] = activeRemote && remote.windowFound;
+        lan["remoteDeathAlgorithm"] = activeRemote ? remote.deathAlgorithm : m_nDeathAlgorithmChoice;
+        lan["remoteRecentEventCount"] = activeRemote ? remote.recentEventCount : 0;
+    }
     lan["localAddresses"] = lanStatus.localAddresses;
     lan["servers"] = json::array();
     for (const auto& server : lanStatus.discoveredServers) {
@@ -21863,10 +22093,16 @@ json CDNFGameCaptureDlg::BuildKeyMappingSettingsJson()
 std::string CDNFGameCaptureDlg::BuildTeamSyncSnapshotPayload()
 {
     std::lock_guard<std::mutex> lock(m_dataMutex);
-    return BuildTeamSyncSnapshotPayloadUnlocked();
+    return BuildTeamSyncSnapshotPayloadUnlocked(false);
 }
 
-std::string CDNFGameCaptureDlg::BuildTeamSyncSnapshotPayloadUnlocked()
+std::string CDNFGameCaptureDlg::BuildLanTeamSyncSnapshotPayload()
+{
+    std::lock_guard<std::mutex> lock(m_dataMutex);
+    return BuildTeamSyncSnapshotPayloadUnlocked(true);
+}
+
+std::string CDNFGameCaptureDlg::BuildTeamSyncSnapshotPayloadUnlocked(bool includeLanExtras)
 {
     json snapshot;
     snapshot["version"] = 1;
@@ -21876,6 +22112,15 @@ std::string CDNFGameCaptureDlg::BuildTeamSyncSnapshotPayloadUnlocked()
     snapshot["isFlipped"] = m_bFlipSides;
     snapshot["outputSeatLabelToKillFile"] = m_bOutputSeatLabelToKillFile;
     snapshot["lastKillerTeam"] = m_lastKillerTeam;
+    if (includeLanExtras) {
+        snapshot["samePick45"] = m_bSamePick45;
+        snapshot["sceneSync"] = {
+            { "seq", m_lanSceneSyncSeq },
+            { "op", m_lanSceneSyncOp },
+            { "killer", m_lanSceneSyncKiller },
+            { "victim", m_lanSceneSyncVictim }
+        };
+    }
     snapshot["players"] = json::array();
 
     for (int i = 0; i < 8; ++i) {
@@ -21893,15 +22138,45 @@ std::string CDNFGameCaptureDlg::BuildTeamSyncSnapshotPayloadUnlocked()
         snapshot["players"].push_back(std::move(player));
     }
     snapshot["recentEvents"] = json::array();
-    size_t recentCount = 0;
-    for (auto it = m_recentEvents.rbegin();
-        it != m_recentEvents.rend() && recentCount < 10; ++it, ++recentCount) {
-        snapshot["recentEvents"].push_back({
-            { "time", DnfJsonUtf8(it->timeText) },
-            { "killer", DnfJsonUtf8(it->killer) },
-            { "dead", DnfJsonUtf8(it->dead) },
-            { "status", DnfJsonUtf8(it->status) }
-        });
+    if (includeLanExtras) {
+        const size_t total = m_recentEvents.size();
+        const size_t start = total > 100 ? (total - 100) : 0;
+        for (size_t idx = start; idx < total; ++idx) {
+            const RecentEvent& ev = m_recentEvents[idx];
+            snapshot["recentEvents"].push_back({
+                { "id", ev.id },
+                { "time", DnfJsonUtf8(ev.timeText) },
+                { "triggerSide", ev.triggerSide },
+                { "killer", DnfJsonUtf8(ev.killer) },
+                { "dead", DnfJsonUtf8(ev.dead) },
+                { "killerIdx", ev.killerIdx },
+                { "deadIdx", ev.deadIdx },
+                { "killerTeam", ev.killerTeam },
+                { "deadTeam", ev.deadTeam },
+                { "redScoreDelta", ev.redScoreDelta },
+                { "blueScoreDelta", ev.blueScoreDelta },
+                { "akDelta", ev.akDelta },
+                { "statsApplied", ev.statsApplied },
+                { "undone", ev.undone },
+                { "status", DnfJsonUtf8(ev.status) },
+                { "algorithm", DnfJsonUtf8(ev.algorithmName) },
+                { "ocrSummary", DnfJsonUtf8(ev.ocrSummary) },
+                { "candidateSummary", DnfJsonUtf8(ev.candidateSummary) },
+                { "readOnly", ev.readOnly }
+            });
+        }
+    }
+    else {
+        size_t recentCount = 0;
+        for (auto it = m_recentEvents.rbegin();
+            it != m_recentEvents.rend() && recentCount < 10; ++it, ++recentCount) {
+            snapshot["recentEvents"].push_back({
+                { "time", DnfJsonUtf8(it->timeText) },
+                { "killer", DnfJsonUtf8(it->killer) },
+                { "dead", DnfJsonUtf8(it->dead) },
+                { "status", DnfJsonUtf8(it->status) }
+            });
+        }
     }
     return snapshot.dump();
 }
@@ -24546,7 +24821,7 @@ bool CDNFGameCaptureDlg::ValidateTeamSyncSnapshot(const json& snapshot, CString&
         errorMessage = L"比赛状态版本不兼容。";
         return false;
     }
-    if (snapshot.dump().size() > 60 * 1024) {
+    if (snapshot.dump().size() > 220 * 1024) {
         errorMessage = L"服务器比赛状态数据过大。";
         return false;
     }
@@ -24639,7 +24914,8 @@ bool CDNFGameCaptureDlg::ValidateTeamSyncSnapshot(const json& snapshot, CString&
 bool CDNFGameCaptureDlg::ApplyTeamSyncSnapshot(const json& snapshot, bool createBackup,
     CString& errorMessage, bool automatic, bool preserveLocalFlip,
     std::uint64_t* appliedEpoch, bool exactRestore,
-    const wchar_t* historyLabel, const wchar_t* historySource)
+    const wchar_t* historyLabel, const wchar_t* historySource,
+    bool syncRecentEvents)
 {
     errorMessage.Empty();
     std::lock_guard<std::mutex> lock(m_dataMutex);
@@ -24763,10 +25039,13 @@ bool CDNFGameCaptureDlg::ApplyTeamSyncSnapshot(const json& snapshot, bool create
     m_totalScoreRed = snapshot["redScore"].get<int>();
     m_totalScoreBlue = snapshot["blueScore"].get<int>();
     m_bRedPickFirst = snapshot["redPickMode"].get<std::string>() != "second";
+    if (snapshot.contains("samePick45") && snapshot["samePick45"].is_boolean()) {
+        m_bSamePick45 = snapshot["samePick45"].get<bool>();
+    }
     if (!preserveLocalFlip && snapshot.contains("isFlipped")) {
         m_bFlipSides = snapshot["isFlipped"].get<bool>();
     }
-    if (!preserveLocalFlip && snapshot.contains("outputSeatLabelToKillFile")) {
+    if (!preserveLocalFlip && !syncRecentEvents && snapshot.contains("outputSeatLabelToKillFile")) {
         m_bOutputSeatLabelToKillFile = snapshot["outputSeatLabelToKillFile"].get<bool>();
     }
     m_lastKillerTeam = snapshot.value("lastKillerTeam", -1);
@@ -24783,6 +25062,42 @@ bool CDNFGameCaptureDlg::ApplyTeamSyncSnapshot(const json& snapshot, bool create
         m_players[i].currentStreak = parsed[i].currentStreak;
     }
 
+    if (syncRecentEvents && snapshot.contains("recentEvents") && snapshot["recentEvents"].is_array()) {
+        std::vector<RecentEvent> syncedEvents;
+        const auto& srcEvents = snapshot["recentEvents"];
+        syncedEvents.reserve((std::min<size_t>)(srcEvents.size(), 100));
+        int fallbackId = 1;
+        for (size_t idx = 0; idx < srcEvents.size() && idx < 100; ++idx) {
+            const auto& item = srcEvents[idx];
+            if (!item.is_object()) continue;
+            RecentEvent ev;
+            ev.id = item.value("id", fallbackId++);
+            ev.time = ::GetTickCount();
+            ev.timeText = CA2W(item.value("time", std::string()).c_str(), CP_UTF8);
+            ev.triggerSide = item.contains("triggerSide") && item["triggerSide"].is_number_integer()
+                ? item["triggerSide"].get<int>() : -1;
+            ev.killer = CA2W(item.value("killer", std::string()).c_str(), CP_UTF8);
+            ev.dead = CA2W(item.value("dead", std::string()).c_str(), CP_UTF8);
+            ev.killerIdx = item.value("killerIdx", -1);
+            ev.deadIdx = item.value("deadIdx", -1);
+            ev.killerTeam = item.value("killerTeam", -1);
+            ev.deadTeam = item.value("deadTeam", -1);
+            ev.redScoreDelta = item.value("redScoreDelta", 0);
+            ev.blueScoreDelta = item.value("blueScoreDelta", 0);
+            ev.akDelta = item.value("akDelta", 0);
+            ev.statsApplied = item.value("statsApplied", true);
+            ev.undone = item.value("undone", false);
+            ev.status = CA2W(item.value("status", std::string()).c_str(), CP_UTF8);
+            ev.algorithmName = CA2W(item.value("algorithm", std::string()).c_str(), CP_UTF8);
+            ev.ocrSummary = CA2W(item.value("ocrSummary", std::string()).c_str(), CP_UTF8);
+            ev.candidateSummary = CA2W(item.value("candidateSummary", std::string()).c_str(), CP_UTF8);
+            ev.cloudSynced = false;
+            ev.readOnly = item.value("readOnly", false);
+            syncedEvents.push_back(std::move(ev));
+        }
+        m_recentEvents = std::move(syncedEvents);
+    }
+
     if (exactRestore) {
         // 历史恢复只负责恢复比赛状态，不改变局域网同步的待确认/撤销状态。
     }
@@ -24791,8 +25106,13 @@ bool CDNFGameCaptureDlg::ApplyTeamSyncSnapshot(const json& snapshot, bool create
         m_teamSyncBackupSnapshot = json::object();
         m_teamSyncBackupAvailable = false;
         m_teamSyncBackupEventBoundaryId = 0;
-        for (const auto& event : m_recentEvents) {
-            m_teamSyncEventBoundaryId = (std::max)(m_teamSyncEventBoundaryId, event.id);
+        if (syncRecentEvents) {
+            m_teamSyncEventBoundaryId = 0;
+        }
+        else {
+            for (const auto& event : m_recentEvents) {
+                m_teamSyncEventBoundaryId = (std::max)(m_teamSyncEventBoundaryId, event.id);
+            }
         }
     }
     else if (createBackup) {
@@ -24843,6 +25163,8 @@ bool CDNFGameCaptureDlg::RefreshAfterTeamSyncApply()
     }
     const bool redPickSaved = ::WritePrivateProfileString(L"Settings", L"RedPickFirst",
         m_bRedPickFirst ? L"1" : L"0", m_iniPath) != FALSE;
+    const bool samePickSaved = ::WritePrivateProfileString(L"Settings", L"SamePick45",
+        m_bSamePick45 ? L"1" : L"0", m_iniPath) != FALSE;
     const bool seatLabelSaved = ::WritePrivateProfileString(L"Settings",
         L"OutputSeatLabelToKillFile",
         m_bOutputSeatLabelToKillFile ? L"1" : L"0", m_iniPath) != FALSE;
@@ -24851,7 +25173,7 @@ bool CDNFGameCaptureDlg::RefreshAfterTeamSyncApply()
     const bool scoreSaved = WriteScoreToFile();
     SyncDataToTree();
     RefreshDisplay();
-    return redPickSaved && seatLabelSaved && aliasesSaved && configSaved && scoreSaved;
+    return redPickSaved && samePickSaved && seatLabelSaved && aliasesSaved && configSaved && scoreSaved;
 }
 
 bool CDNFGameCaptureDlg::RefreshAfterMatchHistoryApply()
@@ -24963,11 +25285,13 @@ void CDNFGameCaptureDlg::LoadKeyMappingLanSettings()
     m_keyMappingLanLastServerId.Trim();
 
     m_teamSyncAutoReceive = GetPrivateProfileInt(L"KeyMappingLan",
-        L"AutoReceiveTeamSync", 0, m_iniPath) != 0;
+        L"AutoReceiveTeamSync", 1, m_iniPath) != 0;
     m_teamSyncAllowClientWrite = GetPrivateProfileInt(L"KeyMappingLan",
-        L"AllowClientTeamSyncWrite", 0, m_iniPath) != 0;
+        L"AllowClientTeamSyncWrite", 1, m_iniPath) != 0;
     m_teamSyncAutoSend = GetPrivateProfileInt(L"KeyMappingLan",
-        L"AutoSendTeamSync", 0, m_iniPath) != 0;
+        L"AutoSendTeamSync", 1, m_iniPath) != 0;
+    m_lanServerSilentMode = GetPrivateProfileInt(L"KeyMappingLan",
+        L"ServerSilentMode", 1, m_iniPath) != 0;
 
     m_keyMappingLanService.SetRole(m_keyMappingLanRole);
     m_keyMappingLanService.SetTeamSyncClientWriteAllowed(
@@ -24976,6 +25300,10 @@ void CDNFGameCaptureDlg::LoadKeyMappingLanSettings()
         m_keyMappingLanRole == KeyMappingLanRole::client && m_teamSyncAutoSend);
     m_keyMappingLanService.SetTeamSyncSubscribed(
         m_keyMappingLanRole == KeyMappingLanRole::client && m_teamSyncAutoReceive);
+    if (m_keyMappingLanRole == KeyMappingLanRole::client) {
+        StopLocalCaptureAndOcrForClientMode();
+    }
+    ApplyLanServerSilentVoicePolicy();
     SaveKeyMappingLanSettings();
 }
 
@@ -24998,17 +25326,25 @@ void CDNFGameCaptureDlg::SaveKeyMappingLanSettings()
         m_teamSyncAllowClientWrite ? L"1" : L"0", m_iniPath);
     WritePrivateProfileString(L"KeyMappingLan", L"AutoSendTeamSync",
         m_teamSyncAutoSend ? L"1" : L"0", m_iniPath);
+    WritePrivateProfileString(L"KeyMappingLan", L"ServerSilentMode",
+        m_lanServerSilentMode ? L"1" : L"0", m_iniPath);
 }
 
 void CDNFGameCaptureDlg::SetKeyMappingLanRole(KeyMappingLanRole role)
 {
     m_keyMappingLanService.SetRole(role);
     ClearTeamSyncState();
+    ClearLanRemoteTelemetry();
     m_keyMappingHook.Uninstall();
     m_keyMappingLocalMask.store(0);
     m_keyMappingActiveMask.store(0);
     m_keyMappingEnabled.store(false);
     m_keyMappingLanRole = role;
+    if (role == KeyMappingLanRole::client) {
+        StopLocalCaptureAndOcrForClientMode();
+        m_teamSyncAutoReceive = true;
+        m_teamSyncAutoSend = true;
+    }
     m_keyMappingLanService.SetTeamSyncClientWriteAllowed(
         role == KeyMappingLanRole::server && m_teamSyncAllowClientWrite);
     m_keyMappingLanService.SetTeamSyncAutoSend(
@@ -25017,8 +25353,10 @@ void CDNFGameCaptureDlg::SetKeyMappingLanRole(KeyMappingLanRole role)
         role == KeyMappingLanRole::client && m_teamSyncAutoReceive);
     m_keyMappingLanWasConnected = false;
     m_teamSyncLastAutoRevision = 0;
+    m_lanLastAppliedSceneSyncSeq = 0;
     m_teamSyncLastAutoResult.Empty();
     m_keyMappingAdminRequired = false;
+    ApplyLanServerSilentVoicePolicy();
     SaveKeyMappingSettings();
     SaveKeyMappingLanSettings();
 }
@@ -26221,6 +26559,7 @@ void CDNFGameCaptureDlg::SyncKillFxWindow()
 {
     const json layout = DnfBuildKillDisplayLayoutJson(m_iniPath);
     const bool wanted = m_bKillDisplayHttpReady &&
+        !IsLanServerSilentCaptureActive() &&
         layout.value("fxFullscreen", 0) == 1 &&
         layout.value("fxEnabled", 1) != 0;
     const int scale = layout.value("fxFullscreenScale", 100);
@@ -26287,15 +26626,21 @@ LRESULT CDNFGameCaptureDlg::OnKeyMappingLanChanged(WPARAM wParam, LPARAM lParam)
         }
     }
 
+    if (becameDisconnected && m_keyMappingLanRole == KeyMappingLanRole::client) {
+        ClearLanRemoteTelemetry();
+        m_lanLastAppliedSceneSyncSeq = 0;
+    }
+
     if (becameConnected && m_keyMappingLanRole == KeyMappingLanRole::server) {
         m_keyMappingLanService.SetTeamSyncClientWriteAllowed(m_teamSyncAllowClientWrite);
-        m_keyMappingEnabled.store(true);
-        OpenKeyDisplayWindow();
-        AppLog(L"🌐 [按键映射] 局域网客户端已连接，正在显示远端按键位置。", RGB(0, 255, 100));
+        ApplyLanServerSilentVoicePolicy();
+        PushLanCaptureTelemetry(true);
+        AppLog(L"🌐 [双机协同] 控制端客户端已连接，已启用采集端权威同步。", RGB(0, 255, 100));
     }
     else if (becameConnected && m_keyMappingLanRole == KeyMappingLanRole::client) {
         m_keyMappingLanLastServerId = CA2W(status.serverId.c_str(), CP_UTF8);
         m_teamSyncLastAutoRevision = 0;
+        m_lanLastAppliedSceneSyncSeq = 0;
         m_keyMappingLanService.SetTeamSyncSubscribed(m_teamSyncAutoReceive);
         m_keyMappingLanService.SetTeamSyncAutoSend(m_teamSyncAutoSend);
         if (m_teamSyncAutoReceive && !status.teamSyncPushSupported) {
@@ -26308,20 +26653,24 @@ LRESULT CDNFGameCaptureDlg::OnKeyMappingLanChanged(WPARAM wParam, LPARAM lParam)
             }
         }
         else if (m_teamSyncAutoReceive) {
-            m_teamSyncLastAutoResult = L"已订阅，正在等待服务器当前状态";
+            m_teamSyncLastAutoResult = L"已订阅，正在同步服务器状态与击杀记录";
         }
         SaveKeyMappingLanSettings();
-        AppLog(L"🌐 [按键映射] 已连接局域网按键服务器。", RGB(0, 255, 100));
+        AppLog(L"🌐 [双机协同] 已连接局域网采集端服务器（本地捕获与 OCR 已锁定禁用）。", RGB(0, 255, 100));
+    }
+    else if (becameDisconnected && m_keyMappingLanRole == KeyMappingLanRole::server) {
+        ApplyLanServerSilentVoicePolicy();
     }
 
     CString currentStatus = CA2W(status.status.c_str(), CP_UTF8);
     if (currentStatus != m_keyMappingLanLastStatus) {
         CString message;
-        if (currentStatus == L"bind_failed") message = L"按键映射服务器启动失败：端口 18778 可能已被占用。";
-        else if (currentStatus == L"socket_failed") message = L"按键映射网络初始化失败。";
+        if (currentStatus == L"bind_failed") message = L"双机采集服务器启动失败：端口 18778 可能已被占用。";
+        else if (currentStatus == L"socket_failed") message = L"双机协同网络初始化失败。";
         else if (currentStatus == L"rejected_pair_code") message = L"连接被拒绝：配对码错误。";
-        else if (currentStatus == L"rejected_busy") message = L"连接被拒绝：服务器已有一台客户端。";
+        else if (currentStatus == L"rejected_busy") message = L"连接被拒绝：服务器已有一台控制端客户端。";
         else if (currentStatus == L"rejected_version") message = L"连接被拒绝：双方软件协议版本不一致。";
+        else if (currentStatus == L"rejected_non_lan") message = L"连接被拒绝：服务器仅允许局域网私网 IP 连接。";
         if (!message.IsEmpty() && m_pWebDlg) {
             DnfSendWebToast(m_pWebDlg, L"key_mapping_error", message);
         }
@@ -26396,9 +26745,31 @@ LRESULT CDNFGameCaptureDlg::OnKeyMappingTeamSync(WPARAM wParam, LPARAM lParam)
                 AppLog(L"⚠️ [比赛同步] " + m_teamSyncLastAutoResult, RGB(255, 180, 0));
             }
             else {
-                m_keyMappingLanService.SetRemoteTeamSyncSnapshot(snapshot.dump(), revision);
+                // 先处理场景规则静默重写序（重置战绩 / 撤销击杀），避免展示页把重置/撤销误播成击杀特效。
+                if (snapshot.contains("sceneSync") && snapshot["sceneSync"].is_object()) {
+                    const auto& ss = snapshot["sceneSync"];
+                    const std::uint64_t seq = ss.value("seq", std::uint64_t{ 0 });
+                    if (seq > 0 && seq != m_lanLastAppliedSceneSyncSeq) {
+                        m_lanLastAppliedSceneSyncSeq = seq;
+                        const std::string op = ss.value("op", std::string());
+                        if (op == "full") {
+                            DnfRequestSceneEdit(json::array({ json{ { "op", "full" } } }));
+                        }
+                        else if (op == "statsRewrite") {
+                            json rewriteOp{ { "op", "statsRewrite" } };
+                            const std::string k = ss.value("killer", std::string());
+                            const std::string v = ss.value("victim", std::string());
+                            if (!k.empty()) rewriteOp["killer"] = k;
+                            if (!v.empty()) rewriteOp["victim"] = v;
+                            DnfRequestSceneEdit(json::array({ rewriteOp }));
+                        }
+                        else if (op == "sceneReset") {
+                            DnfRequestSceneReset(true, true);
+                        }
+                    }
+                }
                 if (!ApplyTeamSyncSnapshot(snapshot, false, error, true,
-                    false, nullptr, false, L"自动同步", L"局域网")) {
+                    false, nullptr, false, L"自动同步", L"局域网", true)) {
                     m_teamSyncLastAutoResult = error.IsEmpty()
                         ? L"服务器自动快照无效，本地数据未修改" : error;
                     webMessage["action"] = "team_sync_error";
@@ -26406,11 +26777,13 @@ LRESULT CDNFGameCaptureDlg::OnKeyMappingTeamSync(WPARAM wParam, LPARAM lParam)
                     AppLog(L"⚠️ [比赛同步] " + m_teamSyncLastAutoResult, RGB(255, 180, 0));
                 }
                 else {
+                    // 应用后再记录与 BroadcastStateToWeb 同源的规范快照，彻底防止客户端回传回环。
+                    m_keyMappingLanService.SetRemoteTeamSyncSnapshot(BuildLanTeamSyncSnapshotPayload(), revision);
                     m_teamSyncLastAutoRevision = revision;
-                    m_teamSyncLastAutoResult.Format(L"已自动同步服务器比赛状态（版本 %llu）",
+                    m_teamSyncLastAutoResult.Format(L"已同步服务器最新状态（版本 %llu）",
                         static_cast<unsigned long long>(revision));
                     RefreshAfterTeamSyncApply();
-                    AppLog(L"✅ [比赛同步] " + m_teamSyncLastAutoResult, RGB(0, 255, 120));
+                    AppLog(L"✅ [双机同步] " + m_teamSyncLastAutoResult, RGB(0, 255, 120));
                 }
             }
         }
@@ -26428,7 +26801,7 @@ LRESULT CDNFGameCaptureDlg::OnKeyMappingTeamSync(WPARAM wParam, LPARAM lParam)
             }
             else if (!ValidateTeamSyncSnapshot(snapshot, error) ||
                 !ApplyTeamSyncSnapshot(snapshot, false, error, true,
-                    false, nullptr, false, L"自动同步", L"局域网")) {
+                    false, nullptr, false, L"远程操控", L"客户端", false)) {
                 m_keyMappingLanService.CompleteTeamSyncProposal(sourceId, proposalId, false,
                     "invalid_snapshot");
                 AppLog(L"⚠️ [比赛同步] 客户端提交无效：" + error, RGB(255, 180, 0));
@@ -26437,9 +26810,85 @@ LRESULT CDNFGameCaptureDlg::OnKeyMappingTeamSync(WPARAM wParam, LPARAM lParam)
                 RefreshAfterTeamSyncApply();
                 m_keyMappingLanService.CompleteTeamSyncProposal(sourceId, proposalId, true, "");
                 m_teamSyncLastAutoResult = L"已接收客户端比赛状态";
-                AppLog(L"✅ [比赛同步] 已接收客户端修改并广播为服务器最新状态。",
+                AppLog(L"✅ [双机同步] 已接收客户端修改并广播为服务器最新状态。",
                     RGB(0, 255, 120));
             }
+        }
+        else if (type == "remote_cmd") {
+            HandleLanRemoteCommandOnServer(message);
+            return 0;
+        }
+        else if (type == "remote_cmd_ack") {
+            const bool ok = message.value("ok", false);
+            const std::string code = message.value("code", std::string());
+            const std::string msgText = message.value("message", std::string());
+            if (!ok && !msgText.empty()) {
+                const CString text = CA2W(msgText.c_str(), CP_UTF8);
+                AppLog(L"⚠️ [双机操控] " + text, RGB(255, 180, 0));
+                webMessage["action"] = (code == "auth_result" || code == "patch_result") ? code : "start_guard";
+                webMessage["success"] = false;
+                webMessage["message"] = msgText;
+            }
+        }
+        else if (type == "capture_telemetry") {
+            if (m_keyMappingLanRole == KeyMappingLanRole::client &&
+                message.contains("telemetry") && message["telemetry"].is_object()) {
+                ApplyLanRemoteTelemetry(message["telemetry"]);
+                // 仅当关键控制/监控状态变化或首次收到遥测时立刻推 Web 界面；纯高频血条刷新由 HTTP /api/state 即时读取。
+                static bool s_lastMon = false;
+                static bool s_lastPend = false;
+                static int s_lastAlgo = -1;
+                static bool s_lastValid = false;
+                LanRemoteTelemetryState snap;
+                {
+                    std::lock_guard<std::mutex> lock(m_lanRemoteTelemetryMutex);
+                    snap = m_lanRemoteTelemetry;
+                }
+                const bool structuralChanged = !s_lastValid ||
+                    snap.monitoring != s_lastMon ||
+                    snap.startPending != s_lastPend ||
+                    snap.deathAlgorithm != s_lastAlgo;
+                s_lastValid = snap.valid;
+                s_lastMon = snap.monitoring;
+                s_lastPend = snap.startPending;
+                s_lastAlgo = snap.deathAlgorithm;
+                if (structuralChanged) {
+                    BroadcastStateToWeb();
+                }
+                return 0;
+            }
+        }
+        else if (type == "remote_notice") {
+            if (m_keyMappingLanRole == KeyMappingLanRole::client) {
+                const std::string kind = message.value("kind", std::string("start_guard"));
+                const std::string msgText = message.value("message", std::string());
+                if (!msgText.empty()) {
+                    AppLog(L"📢 [采集端提示] " + CString(CA2W(msgText.c_str(), CP_UTF8)), RGB(255, 200, 80));
+                    webMessage["action"] = (kind == "auth_result" || kind == "patch_result" || kind == "key_mapping_error")
+                        ? kind : "start_guard";
+                    webMessage["success"] = false;
+                    webMessage["message"] = msgText;
+                }
+            }
+        }
+        else if (type == "remote_console_logs") {
+            if (m_keyMappingLanRole == KeyMappingLanRole::client &&
+                m_pWebDlg && message.contains("logs") && message["logs"].is_array()) {
+                json forwarded = json::array();
+                for (const auto& item : message["logs"]) {
+                    if (!item.is_object()) continue;
+                    forwarded.push_back({
+                        { "text", std::string("[采集端] ") + item.value("text", std::string()) },
+                        { "color", item.value("color", std::string("#8be9fd")) }
+                    });
+                }
+                if (!forwarded.empty()) {
+                    json logMsg{ { "action", "console_logs" }, { "logs", forwarded } };
+                    CString jsonStr = CA2W(logMsg.dump().c_str(), CP_UTF8);
+                    m_pWebDlg->SendStateToWeb(jsonStr);
+                }
+            }
+            return 0;
         }
         else if (type == "team_sync_propose_result") {
             if (!message.value("accepted", false)) {
@@ -26483,6 +26932,449 @@ LRESULT CDNFGameCaptureDlg::OnKeyMappingTeamSync(WPARAM wParam, LPARAM lParam)
         BroadcastStateToWeb();
     }
     return 0;
+}
+
+bool CDNFGameCaptureDlg::IsLanRemoteControllerMode() const
+{
+    return m_keyMappingLanRole == KeyMappingLanRole::client;
+}
+
+bool CDNFGameCaptureDlg::IsLanServerSilentCaptureActive() const
+{
+    if (m_keyMappingLanRole != KeyMappingLanRole::server || !m_lanServerSilentMode) return false;
+    const KeyMappingLanStatusSnapshot st = m_keyMappingLanService.GetStatusSnapshot();
+    return st.running;
+}
+
+void CDNFGameCaptureDlg::ApplyLanServerSilentVoicePolicy()
+{
+    const bool silent = IsLanServerSilentCaptureActive();
+    g_lanServerMuteOverride.store(silent, std::memory_order_release);
+    DnfSyncKillVoicePlaybackPolicy(m_iniPath);
+    if (silent) {
+        HideKillDisplayWindow();
+        if (m_pKillFxDlg && ::IsWindow(m_pKillFxDlg->GetSafeHwnd()) && m_pKillFxDlg->IsOverlayVisible()) {
+            m_pKillFxDlg->HideOverlay();
+        }
+        HideKeyDisplayWindow();
+    }
+    else {
+        SyncKillFxWindow();
+    }
+}
+
+void CDNFGameCaptureDlg::StopLocalCaptureAndOcrForClientMode()
+{
+    if (m_bIsRunning) {
+        m_bIsRunning = FALSE;
+        KillTimer(1);
+        KillTimer(3);
+        ResetDeathXStableState();
+        m_ocrMonitoringGeneration.fetch_add(1);
+        if (m_btnStart.m_hWnd) m_btnStart.SetWindowText(L"开始监控");
+        if (m_status.m_hWnd) m_status.SetWindowText(L"客户端模式");
+    }
+    m_bOcrStartPending.store(false, std::memory_order_release);
+    m_bOcrHealthCheckPending.store(false, std::memory_order_release);
+    m_bOcrRecoveryPending.store(false, std::memory_order_release);
+    m_bStartAfterOcrReady.store(false, std::memory_order_release);
+    if (m_pWGC) SafeDeleteWGC();
+    if (m_pCamera) SafeDeleteCamera();
+    if (GetSafeHwnd() && IsWindowVisible()) {
+        ShowWindow(SW_HIDE);
+    }
+    ReleaseMonitoringBuffersOnStop();
+}
+
+void CDNFGameCaptureDlg::RecordLanSceneSyncOp(const std::string& op,
+    const std::string& killer, const std::string& victim)
+{
+    std::lock_guard<std::mutex> lock(m_dataMutex);
+    ++m_lanSceneSyncSeq;
+    m_lanSceneSyncOp = op;
+    m_lanSceneSyncKiller = killer;
+    m_lanSceneSyncVictim = victim;
+}
+
+void CDNFGameCaptureDlg::NotifyStartGuardOrRemote(const CString& message,
+    const wchar_t* dialogTitle, const char* noticeKind)
+{
+    const std::string kind = (noticeKind && *noticeKind) ? noticeKind : "start_guard";
+    const std::string utf8Msg = std::string(CW2A(message, CP_UTF8));
+    if (m_lanExecutingRemoteCmd) {
+        m_lanRemoteCmdFailed = true;
+        m_lanRemoteCmdFailCode = kind;
+        m_lanRemoteCmdFailMessage = utf8Msg;
+        return;
+    }
+    if (IsLanServerSilentCaptureActive()) {
+        m_keyMappingLanService.PushRemoteNotice(kind, utf8Msg);
+        return;
+    }
+    if (!IsWindowVisible() && m_pWebDlg) {
+        json reply;
+        reply["action"] = kind;
+        reply["success"] = false;
+        reply["message"] = utf8Msg;
+        CString jsonStr = CA2W(reply.dump().c_str(), CP_UTF8);
+        m_pWebDlg->SendStateToWeb(jsonStr);
+    }
+    else {
+        ShowCenteredMsgBox(message, dialogTitle ? dialogTitle : L"提示", MB_ICONWARNING);
+    }
+}
+
+nlohmann::json CDNFGameCaptureDlg::BuildLanCaptureTelemetryJson()
+{
+    json t;
+    const bool running = (m_bIsRunning == TRUE);
+    t["monitoring"] = running;
+    t["startPending"] = m_bOcrStartPending.load(std::memory_order_acquire) && !running;
+    t["ocrReady"] = m_bOcrEngineReady.load(std::memory_order_acquire);
+    t["deathAlgorithm"] = m_nDeathAlgorithmChoice;
+    bool deathPatchInstalled = false;
+    wchar_t cachedImagePacks2[MAX_PATH] = { 0 };
+    ::GetPrivateProfileString(L"Settings", L"ImagePacks2Path", L"", cachedImagePacks2, MAX_PATH, m_iniPath);
+    CString cachedPatchDir = cachedImagePacks2;
+    cachedPatchDir.Trim();
+    if (!cachedPatchDir.IsEmpty()) {
+        deathPatchInstalled = DnfFileExists(DnfJoinPath(cachedPatchDir, DEATH_X_PATCH_FILE_NAME));
+    }
+    t["deathPatchInstalled"] = deathPatchInstalled;
+    t["windowFound"] = (m_cachedGameHwnd != nullptr && ::IsWindow(m_cachedGameHwnd)) ||
+        (::FindWindow(NULL, DNF_WINDOW_NAME) != nullptr);
+    t["hpLeft"] = running ? m_hpPercent[0].load() : -1;
+    t["hpRight"] = running ? m_hpPercent[1].load() : -1;
+    {
+        DnfRoundHpPublic r;
+        {
+            std::lock_guard<std::mutex> pub(g_roundHpPubMutex);
+            r = g_roundHpPub;
+        }
+        const DWORD now = ::GetTickCount();
+        t["round"] = {
+            { "no", r.no },
+            { "active", r.active },
+            { "start", { r.start[0], r.start[1] } },
+            { "end", { r.end[0], r.end[1] } },
+            { "min", { r.low[0], r.low[1] } },
+            { "winner", r.winner },
+            { "startAgoMs", r.no > 0 ? (long long)(now - r.startTick) : -1LL },
+            { "endAgoMs", (r.no > 0 && r.endTick != 0) ? (long long)(now - r.endTick) : -1LL }
+        };
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_dataMutex);
+        t["recentEventCount"] = static_cast<int>(m_recentEvents.size());
+    }
+    t["matchHistory"] = BuildMatchHistoryStateJson();
+    return t;
+}
+
+void CDNFGameCaptureDlg::PushLanCaptureTelemetry(bool immediate)
+{
+    if (m_keyMappingLanRole != KeyMappingLanRole::server) return;
+    if (!m_keyMappingLanService.GetStatusSnapshot().running) return;
+    try {
+        m_keyMappingLanService.SetCaptureTelemetry(BuildLanCaptureTelemetryJson().dump(), immediate);
+    }
+    catch (...) {}
+}
+
+void CDNFGameCaptureDlg::ApplyLanRemoteTelemetry(const json& t)
+{
+    const DWORD now = ::GetTickCount();
+    std::lock_guard<std::mutex> lock(m_lanRemoteTelemetryMutex);
+    m_lanRemoteTelemetry.valid = true;
+    m_lanRemoteTelemetry.monitoring = t.value("monitoring", false);
+    m_lanRemoteTelemetry.startPending = t.value("startPending", false);
+    m_lanRemoteTelemetry.ocrReady = t.value("ocrReady", false);
+    m_lanRemoteTelemetry.windowFound = t.value("windowFound", false);
+    m_lanRemoteTelemetry.deathAlgorithm = t.value("deathAlgorithm", 0);
+    m_lanRemoteTelemetry.deathPatchInstalled = t.value("deathPatchInstalled", false);
+    m_lanRemoteTelemetry.hpLeft = t.value("hpLeft", -1);
+    m_lanRemoteTelemetry.hpRight = t.value("hpRight", -1);
+    m_lanRemoteTelemetry.recentEventCount = t.value("recentEventCount", 0);
+    if (t.contains("round") && t["round"].is_object()) {
+        const auto& r = t["round"];
+        m_lanRemoteTelemetry.roundNo = r.value("no", 0);
+        m_lanRemoteTelemetry.roundActive = r.value("active", false);
+        m_lanRemoteTelemetry.roundWinner = r.value("winner", -1);
+        if (r.contains("start") && r["start"].is_array() && r["start"].size() >= 2) {
+            m_lanRemoteTelemetry.roundStart[0] = r["start"][0].get<int>();
+            m_lanRemoteTelemetry.roundStart[1] = r["start"][1].get<int>();
+        }
+        if (r.contains("end") && r["end"].is_array() && r["end"].size() >= 2) {
+            m_lanRemoteTelemetry.roundEnd[0] = r["end"][0].get<int>();
+            m_lanRemoteTelemetry.roundEnd[1] = r["end"][1].get<int>();
+        }
+        if (r.contains("min") && r["min"].is_array() && r["min"].size() >= 2) {
+            m_lanRemoteTelemetry.roundLow[0] = r["min"][0].get<int>();
+            m_lanRemoteTelemetry.roundLow[1] = r["min"][1].get<int>();
+        }
+        const long long startAgo = r.value("startAgoMs", -1LL);
+        const long long endAgo = r.value("endAgoMs", -1LL);
+        m_lanRemoteTelemetry.roundStartTick = startAgo >= 0 ? (now - static_cast<DWORD>(startAgo)) : 0;
+        m_lanRemoteTelemetry.roundEndTick = endAgo >= 0 ? (now - static_cast<DWORD>(endAgo)) : 0;
+    }
+    if (t.contains("matchHistory") && t["matchHistory"].is_object()) {
+        m_lanRemoteTelemetry.matchHistory = t["matchHistory"];
+    }
+}
+
+void CDNFGameCaptureDlg::ClearLanRemoteTelemetry()
+{
+    std::lock_guard<std::mutex> lock(m_lanRemoteTelemetryMutex);
+    m_lanRemoteTelemetry = LanRemoteTelemetryState{};
+}
+
+bool CDNFGameCaptureDlg::SendLanRemoteControlCommand(const std::string& action,
+    const json& payload, bool includeRosterSnapshot)
+{
+    json finalPayload = payload.is_object() ? payload : json::object();
+    if (includeRosterSnapshot) {
+        try {
+            finalPayload["rosterSync"] = json::parse(BuildTeamSyncSnapshotPayload());
+        }
+        catch (...) {}
+    }
+    std::string error;
+    const unsigned int cmdId = m_keyMappingLanService.SendRemoteCommand(
+        action, finalPayload.dump(), error);
+    if (cmdId != 0) return true;
+
+    CString msg = L"当前为双机客户端（操控端，已禁用本地捕获与 OCR）：";
+    if (error == "not connected to server") {
+        msg += L"尚未连接服务器，请先在「双机协同」面板中连接采集端服务器。";
+    }
+    else if (error == "write_not_allowed") {
+        msg += L"服务器尚未开启「允许客户端远程操控」。";
+    }
+    else if (error == "server does not support remote control") {
+        msg += L"服务器版本过旧，不支持远程操控，请升级两端为同一版本。";
+    }
+    else {
+        msg += CA2W(error.c_str(), CP_UTF8);
+    }
+    AppLog(L"⚠️ [双机操控] " + msg, RGB(255, 180, 0));
+    if (m_pWebDlg) DnfSendWebToast(m_pWebDlg, L"start_guard", msg);
+    BroadcastStateToWeb();
+    return false;
+}
+
+void CDNFGameCaptureDlg::HandleLanRemoteCommandOnServer(const json& message)
+{
+    const std::string sourceId = message.value("sourceId", std::string());
+    const unsigned int cmdId = message.value("cmdId", 0u);
+    const std::string action = message.value("action", std::string());
+    const json payload = message.contains("payload") && message["payload"].is_object()
+        ? message["payload"] : json::object();
+
+    const KeyMappingLanStatusSnapshot status = m_keyMappingLanService.GetStatusSnapshot();
+    if (m_keyMappingLanRole != KeyMappingLanRole::server || !status.connected || !m_teamSyncAllowClientWrite) {
+        m_keyMappingLanService.CompleteRemoteCommand(sourceId, cmdId, false,
+            "write_not_allowed", "服务器未开启允许客户端远程操控。");
+        return;
+    }
+
+    // 严格白名单：只允许操控比赛与监控，禁止授权/路径/退出/删库等本机敏感操作。
+    const bool allowed =
+        action == "cmd_monitor" ||
+        action == "cmd_swap" ||
+        action == "cmd_reset_stats" ||
+        action == "cmd_set_death_algorithm" ||
+        action == "cmd_set_red_pick_mode" ||
+        action == "cmd_set_same_pick_45" ||
+        action == "cmd_undo_event" ||
+        action == "cmd_match_history_undo" ||
+        action == "cmd_match_history_redo" ||
+        action == "cmd_match_history_restore" ||
+        action == "cmd_manual_kill";
+    if (!allowed) {
+        m_keyMappingLanService.CompleteRemoteCommand(sourceId, cmdId, false,
+            "forbidden_remote_action", "该操作不允许通过远程客户端执行。");
+        return;
+    }
+
+    m_lanExecutingRemoteCmd = true;
+    m_lanRemoteCmdFailed = false;
+    m_lanRemoteCmdFailCode.clear();
+    m_lanRemoteCmdFailMessage.clear();
+
+    struct RemoteCmdGuard {
+        bool& flag;
+        ~RemoteCmdGuard() { flag = false; }
+    } guard{ m_lanExecutingRemoteCmd };
+
+    if (action == "cmd_monitor") {
+        const bool wantStart = payload.value("state", false);
+        if (wantStart && payload.contains("rosterSync") && payload["rosterSync"].is_object()) {
+            CString syncErr;
+            if (ValidateTeamSyncSnapshot(payload["rosterSync"], syncErr) &&
+                ApplyTeamSyncSnapshot(payload["rosterSync"], false, syncErr, true,
+                    false, nullptr, false, L"开赛同步", L"客户端", false)) {
+                RefreshAfterTeamSyncApply();
+            }
+        }
+        if ((m_bIsRunning == TRUE) != wantStart) {
+            OnBnClickedStart();
+        }
+    }
+    else if (action == "cmd_swap") {
+        m_chkFlip.SetCheck(m_chkFlip.GetCheck() == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED);
+        OnBnClickedFlip();
+    }
+    else if (action == "cmd_set_death_algorithm") {
+        int algo = payload.value("value", 0);
+        if (algo < 0 || algo > 1) algo = 0;
+        m_nDeathAlgorithmChoice = algo;
+        if (m_cmbDeathAlgorithm.m_hWnd) m_cmbDeathAlgorithm.SetCurSel(m_nDeathAlgorithmChoice);
+        CString val;
+        val.Format(L"%d", m_nDeathAlgorithmChoice);
+        WritePrivateProfileString(L"Settings", L"DeathXAlgorithm", val, m_iniPath);
+        CString names[] = { L"大X颜色个数判断", L"打补丁红蓝判断" };
+        AppLog(L"⚙️ [远程操控] 死亡X算法已切换为: " + names[m_nDeathAlgorithmChoice], RGB(0, 255, 255));
+        BroadcastStateToWeb();
+    }
+    else if (action == "cmd_set_same_pick_45") {
+        const bool enabled = payload.value("enabled", false);
+        {
+            std::lock_guard<std::mutex> dataLock(m_dataMutex);
+            m_bSamePick45 = enabled;
+        }
+        ::WritePrivateProfileString(L"Settings", L"SamePick45", enabled ? L"1" : L"0", m_iniPath);
+        WriteScoreToFile();
+        BroadcastStateToWeb();
+    }
+    else if (action == "cmd_set_red_pick_mode") {
+        MarkMatchMutation(L"修改选人顺序", L"客户端");
+        const bool redPickFirst = payload.value("mode", std::string("first")) != "second";
+        {
+            std::lock_guard<std::mutex> dataLock(m_dataMutex);
+            m_bRedPickFirst = redPickFirst;
+        }
+        ::WritePrivateProfileString(L"Settings", L"RedPickFirst", redPickFirst ? L"1" : L"0", m_iniPath);
+        WriteScoreToFile();
+        BroadcastStateToWeb();
+    }
+    else if (action == "cmd_undo_event") {
+        const int eventId = payload.value("id", 0);
+        std::string killerUtf8;
+        std::string victimUtf8;
+        {
+            json rewriteOp{ { "op", "statsRewrite" } };
+            std::lock_guard<std::mutex> lock(m_dataMutex);
+            for (const auto& ev : m_recentEvents) {
+                if (ev.id != eventId) continue;
+                killerUtf8 = std::string(CW2A(ev.killer, CP_UTF8));
+                victimUtf8 = std::string(CW2A(ev.dead, CP_UTF8));
+                rewriteOp["killer"] = killerUtf8;
+                rewriteOp["victim"] = victimUtf8;
+                break;
+            }
+            DnfRequestSceneEdit(json::array({ rewriteOp }));
+        }
+        if (ToggleReviewEvent(eventId)) {
+            RecordLanSceneSyncOp("statsRewrite", killerUtf8, victimUtf8);
+            RefreshAfterTeamSyncApply();
+            BroadcastStateToWeb();
+        }
+        else {
+            DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
+            m_lanRemoteCmdFailed = true;
+            m_lanRemoteCmdFailCode = "start_guard";
+            m_lanRemoteCmdFailMessage = "该条击杀记录不存在或当前不可撤销/恢复。";
+        }
+    }
+    else if (action == "cmd_match_history_undo") {
+        CString error;
+        DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewrite" } } }));
+        if (UndoMatchHistory(error)) {
+            RecordLanSceneSyncOp("statsRewrite");
+            AppLog(L"↩️ [远程操控] 已撤销上一条场上操作。", RGB(255, 210, 80));
+        }
+        else {
+            if (error.IsEmpty() || error.Find(L"已撤销") < 0)
+                DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
+            m_lanRemoteCmdFailed = true;
+            m_lanRemoteCmdFailCode = "start_guard";
+            m_lanRemoteCmdFailMessage = DnfJsonUtf8(error.IsEmpty() ? L"没有可以撤销的场上操作。" : error);
+        }
+        BroadcastStateToWeb();
+    }
+    else if (action == "cmd_match_history_redo") {
+        CString error;
+        DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewrite" } } }));
+        if (RedoMatchHistory(error)) {
+            RecordLanSceneSyncOp("statsRewrite");
+            AppLog(L"↪️ [远程操控] 已重做下一条场上操作。", RGB(0, 220, 255));
+        }
+        else {
+            if (error.IsEmpty() || error.Find(L"已重做") < 0)
+                DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
+            m_lanRemoteCmdFailed = true;
+            m_lanRemoteCmdFailCode = "start_guard";
+            m_lanRemoteCmdFailMessage = DnfJsonUtf8(error.IsEmpty() ? L"没有可以重做的场上操作。" : error);
+        }
+        BroadcastStateToWeb();
+    }
+    else if (action == "cmd_match_history_restore") {
+        const std::uint64_t entryId = payload.value("id", std::uint64_t{ 0 });
+        CString error;
+        DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewrite" } } }));
+        if (entryId != 0 && RestoreMatchHistoryToEntry(entryId, error)) {
+            RecordLanSceneSyncOp("statsRewrite");
+            AppLog(L"↩️ [远程操控] 已回溯到选中的操作。", RGB(105, 226, 170));
+        }
+        else {
+            if (error.IsEmpty() || error.Find(L"保存失败") < 0)
+                DnfRequestSceneEdit(json::array({ json{ { "op", "statsRewriteCancel" } } }));
+            m_lanRemoteCmdFailed = true;
+            m_lanRemoteCmdFailCode = "start_guard";
+            m_lanRemoteCmdFailMessage = DnfJsonUtf8(error.IsEmpty() ? L"选中的操作记录已不存在。" : error);
+        }
+        BroadcastStateToWeb();
+    }
+    else if (action == "cmd_reset_stats") {
+        const bool clearPlayers = payload.value("clearPlayers", false);
+        MarkMatchMutation(clearPlayers ? L"远程清空选手" : L"远程重置战绩", L"客户端");
+        {
+            std::lock_guard<std::mutex> dataLock(m_dataMutex);
+            m_totalScoreRed = 0;
+            m_totalScoreBlue = 0;
+            m_recentEvents.clear();
+            ResetMatchCooldownState(L"远程重置");
+            m_bRedPickFirst = false;
+            ::WritePrivateProfileString(L"Settings", L"RedPickFirst", L"0", m_iniPath);
+            for (int i = 0; i < 8; i++) {
+                if (clearPlayers) {
+                    m_players[i].name.Empty();
+                    m_players[i].aliases.clear();
+                    m_players[i].team = (i < 4) ? 0 : 1;
+                }
+                m_players[i].kills = 0;
+                m_players[i].deaths = 0;
+                m_players[i].currentStreak = 0;
+                m_players[i].akCount = 0;
+            }
+        }
+        if (m_editVisualLogs.m_hWnd) m_editVisualLogs.SetWindowText(L"");
+        NotifyIdentityRoundReset(clearPlayers ? L"远程清空场上数据/重置战绩" : L"远程重置战绩");
+        DnfRequestSceneEdit(json::array({ json{ { "op", "full" } } }));
+        RecordLanSceneSyncOp("full");
+        RefreshAfterTeamSyncApply();
+        BroadcastStateToWeb();
+    }
+    else if (action == "cmd_manual_kill") {
+        const int side = payload.value("side", 0);
+        if (side == 0 || side == 1) ManualTriggerKill(side);
+    }
+
+    PushLanCaptureTelemetry(true);
+    m_keyMappingLanService.CompleteRemoteCommand(sourceId, cmdId,
+        !m_lanRemoteCmdFailed,
+        m_lanRemoteCmdFailed ? m_lanRemoteCmdFailCode : "ok",
+        m_lanRemoteCmdFailed ? m_lanRemoteCmdFailMessage : "");
 }
 
 // ============================================================================
@@ -26716,8 +27608,7 @@ bool CDNFGameCaptureDlg::EnsureDeathPatchInstalled()
     if (!DnfFileExists(srcPatch)) {
         CString msg;
         msg.Format(L"选择了【打补丁红蓝判断】，但 EXE 同目录没有找到：\r\n%s\r\n\r\n请先把这个 NPK 放到软件 EXE 同目录，再开始监控。", DEATH_X_PATCH_FILE_NAME);
-        if (!IsWindowVisible() && m_pWebDlg) DnfSendWebToast(m_pWebDlg, L"patch_result", msg);
-        else ShowCenteredMsgBox(msg, L"缺少补丁文件", MB_ICONWARNING);
+        NotifyStartGuardOrRemote(msg, L"缺少补丁文件", "patch_result");
         return false;
     }
 
@@ -26725,8 +27616,7 @@ bool CDNFGameCaptureDlg::EnsureDeathPatchInstalled()
     bool found = FindDnfImagePacks2Folder(imagePacks2);
     if (!found) {
         CString msg = L"选择了【打补丁红蓝判断】，但没有找到地下城与勇士\\ImagePacks2 文件夹。\r\n\r\n软件会自动搜索各磁盘并缓存路径；本次搜索失败。请确认 DNF 已安装，或把 ImagePacks2Path 写入 config.ini 的 [Settings]。";
-        if (!IsWindowVisible() && m_pWebDlg) DnfSendWebToast(m_pWebDlg, L"patch_result", msg);
-        else ShowCenteredMsgBox(msg, L"未找到DNF目录", MB_ICONWARNING);
+        NotifyStartGuardOrRemote(msg, L"未找到DNF目录", "patch_result");
         return false;
     }
 
@@ -26740,9 +27630,9 @@ bool CDNFGameCaptureDlg::EnsureDeathPatchInstalled()
     notice.Format(L"选择了【打补丁红蓝判断】，当前还没有检测到补丁。\r\n\r\n第一次打补丁请先关闭游戏客户端；如果游戏正在运行，补丁复制后也需要重新上游戏才会生效。\r\n\r\n软件已自动找到游戏补丁目录：\r\n%s\r\n\r\n点击【确定】会把 EXE 同目录下的\r\n%s\r\n复制进去并继续开始监控；点击【取消】则不打补丁，也不会开始监控。", (LPCTSTR)imagePacks2, DEATH_X_PATCH_FILE_NAME);
 
     // C++ 端点击开始监控：使用原生“确定/取消”对话框。
-    // Web 端点击开始监控：前端已经弹过确认框，这里直接执行复制，避免二次确认。
-    if (!IsWindowVisible() && m_pWebDlg) {
-        AppLog(L"🧩 [补丁算法] Web端已确认安装补丁，开始复制 NPK。", RGB(0, 255, 255));
+    // Web 端 / 远程操控点击开始监控：前端已经弹过确认框，这里直接执行复制，避免二次确认或在游戏屏弹窗。
+    if ((!IsWindowVisible() && m_pWebDlg) || m_lanExecutingRemoteCmd || IsLanServerSilentCaptureActive()) {
+        AppLog(L"🧩 [补丁算法] Web端/控制端已确认安装补丁，开始复制 NPK。", RGB(0, 255, 255));
     }
     else {
         int ret = ShowCenteredMsgBox(notice, L"确认安装死亡X补丁", MB_OKCANCEL | MB_ICONINFORMATION | MB_TOPMOST | MB_SYSTEMMODAL);
@@ -26756,15 +27646,17 @@ bool CDNFGameCaptureDlg::EnsureDeathPatchInstalled()
         DWORD err = ::GetLastError();
         CString msg;
         msg.Format(L"补丁复制失败。\r\n\r\n源文件：%s\r\n目标：%s\r\n错误码：%lu\r\n\r\n请尝试用管理员身份运行，或手动复制。", (LPCTSTR)srcPatch, (LPCTSTR)dstPatch, err);
-        if (!IsWindowVisible() && m_pWebDlg) DnfSendWebToast(m_pWebDlg, L"patch_result", msg);
-        else ShowCenteredMsgBox(msg, L"补丁安装失败", MB_ICONWARNING);
+        NotifyStartGuardOrRemote(msg, L"补丁安装失败", "patch_result");
         return false;
     }
 
     CString okMsg;
     okMsg.Format(L"补丁安装成功！\r\n\r\n已复制到：\r\n%s\r\n\r\n如果游戏客户端正在运行，请重新上游戏后再使用【打补丁红蓝判断】。", (LPCTSTR)dstPatch);
     AppLog(L"✅ [补丁算法] 已自动安装补丁：" + dstPatch, RGB(0, 255, 100));
-    if (!IsWindowVisible() && m_pWebDlg) DnfSendWebToast(m_pWebDlg, L"patch_result", okMsg);
+    if (m_lanExecutingRemoteCmd || IsLanServerSilentCaptureActive()) {
+        m_keyMappingLanService.PushRemoteNotice("patch_result", std::string(CW2A(okMsg, CP_UTF8)));
+    }
+    else if (!IsWindowVisible() && m_pWebDlg) DnfSendWebToast(m_pWebDlg, L"patch_result", okMsg);
     else ShowCenteredMsgBox(okMsg, L"补丁安装成功", MB_ICONINFORMATION);
     return true;
 }

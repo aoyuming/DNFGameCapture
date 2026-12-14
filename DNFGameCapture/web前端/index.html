@@ -4,9 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>DNF点将工具</title>
-    <meta name="dnf-web-layout-version" content="20261108-6.0.2-2">
-    <link rel="stylesheet" href="style.css?v=20261108-6.0.2-2">
-    <link rel="stylesheet" href="scene-rules-ui.css?v=20261108-6.0.2-2">
+    <meta name="dnf-web-layout-version" content="20261214-6.1.0-1">
+    <link rel="stylesheet" href="style.css?v=20261214-6.1.0-1">
+    <link rel="stylesheet" href="scene-rules-ui.css?v=20261214-6.1.0-1">
 </head>
 <body>
     <svg class="rd-sprite" width="0" height="0" aria-hidden="true" focusable="false">
@@ -139,7 +139,7 @@
                             <div class="more-controls-section">
                                 <div class="more-controls-title">工具</div>
                                 <button class="ctrl-btn btn-key-mapping" id="btn-key-mapping">⌨ 按键映射</button>
-                                <button class="ctrl-btn btn-key-lan" id="btn-key-lan">局域网同步</button>
+                                <button class="ctrl-btn btn-key-lan" id="btn-key-lan">双机协同</button>
                                 <button class="ctrl-btn btn-console-toggle" id="btn-console-open">🧾 C++日志 <span class="console-toggle-count" id="console-toggle-count">0</span></button>
                             </div>
                             <div class="more-controls-section">
@@ -377,8 +377,8 @@
         <div class="key-lan-dialog" role="dialog" aria-modal="true" aria-labelledby="key-lan-title">
             <div class="key-mapping-header">
                 <div>
-                    <div class="key-mapping-title" id="key-lan-title">局域网同步</div>
-                    <div class="key-mapping-subtitle">连接一台客户端，同步按键位置和比赛数据</div>
+                    <div class="key-mapping-title" id="key-lan-title">双机协同（局域网同步）</div>
+                    <div class="key-mapping-subtitle">游戏机作服务器端采集画面与 OCR，推流机作客户端远程操控与输出 OBS（以服务器为准）</div>
                 </div>
                 <button class="key-mapping-close" id="btn-key-lan-close" title="关闭">&times;</button>
             </div>
@@ -390,9 +390,9 @@
                         <label class="key-lan-field role-field">
                             <span>工作模式</span>
                             <select id="key-lan-role">
-                                <option value="standalone">单机</option>
-                                <option value="server">服务器</option>
-                                <option value="client">客户端</option>
+                                <option value="standalone">单机模式</option>
+                                <option value="server">服务器端（游戏机 · 采集画面）</option>
+                                <option value="client">客户端（推流机 · 远程操控）</option>
                             </select>
                         </label>
                         <div class="key-lan-status" id="key-lan-status">单机模式</div>
@@ -445,21 +445,26 @@
                     <div class="key-lan-feature-hint" id="key-lan-key-status">联网后只同步 14 个位置的亮灭，不传输键名、颜色或透明度。</div>
                 </section>
 
-                <section class="key-team-sync-panel" id="key-team-sync-panel" aria-label="比赛数据同步">
-                    <div class="key-lan-section-title">比赛数据</div>
+                <section class="key-team-sync-panel" id="key-team-sync-panel" aria-label="双机协同与远程操控">
+                    <div class="key-lan-section-title">双机协同与远程操控（以服务器为准）</div>
                     <label class="key-team-auto-toggle" id="key-team-allow-write-wrap" hidden>
                         <input type="checkbox" id="team-sync-allow-client-write">
-                        <span>允许客户端修改比赛状态</span>
+                        <span>允许客户端远程操控（改阵容、比分、启停监控、切算法、撤销击杀）</span>
+                    </label>
+                    <label class="key-team-auto-toggle" id="lan-server-silent-wrap" hidden>
+                        <input type="checkbox" id="lan-server-silent-mode">
+                        <span>采集端静默模式（静音、隐藏本机展示窗、报错转发到客户端，防游戏屏露馅）</span>
                     </label>
                     <label class="key-team-auto-toggle" id="key-team-auto-wrap">
                         <input type="checkbox" id="team-sync-auto-receive">
-                        <span>自动接收服务器比赛状态</span>
+                        <span>自动接收服务器全量状态（比分、阵容、击杀记录、血条、日志）</span>
                     </label>
                     <label class="key-team-auto-toggle" id="key-team-auto-send-wrap" hidden>
                         <input type="checkbox" id="team-sync-auto-send">
-                        <span>同步本机修改到服务器</span>
+                        <span>自动同步客户端操作到服务器</span>
                     </label>
-                    <div class="key-team-sync-hint" id="key-team-sync-status">切换为客户端并连接后，可以同步比分、名单和战绩。</div>
+                    <div class="key-team-sync-hint" id="lan-remote-telemetry-status">单机模式：所有采集、OCR 与展示均在本机运行。</div>
+                    <div class="key-team-sync-hint" id="key-team-sync-status">切换为服务器端（游戏机）或客户端（推流机）后，可进行双机协同操控。</div>
                     <div class="key-team-sync-actions" id="key-team-sync-actions">
                         <button class="key-lan-button primary" id="btn-key-team-sync">获取服务器比赛状态</button>
                         <button class="key-lan-button" id="btn-key-team-undo-sync" hidden>撤销本次同步</button>
@@ -780,9 +785,9 @@
         </section>
     </div>
 
-    <script src="scene-rules.js?v=20261108-6.0.2-2" defer></script>
-    <script src="main.js?v=20261108-6.0.2-2" defer></script>
-    <script src="scene-rules-ui.js?v=20261108-6.0.2-2" defer></script>
-    <script src="scene-state-ui.js?v=20261108-6.0.2-2" defer></script>
+    <script src="scene-rules.js?v=20261214-6.1.0-1" defer></script>
+    <script src="main.js?v=20261214-6.1.0-1" defer></script>
+    <script src="scene-rules-ui.js?v=20261214-6.1.0-1" defer></script>
+    <script src="scene-state-ui.js?v=20261214-6.1.0-1" defer></script>
 </body>
 </html>

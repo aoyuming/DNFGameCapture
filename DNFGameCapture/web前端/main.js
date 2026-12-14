@@ -89,7 +89,7 @@ let pendingAliasPopoverName = '';
 let pendingAliasPopoverInput = null;
 let activeAliasPopoverInput = null;
 let ignoreNextDocumentClickUntil = 0;
-const WEB_LAYOUT_VERSION = '20261108-6.0.2-2';
+const WEB_LAYOUT_VERSION = '20261214-6.1.0-1';
 const ALIAS_POPOVER_OFFSET_X = 8;
 const CLOUD_MATCH_WEB_THEMES = new Set([
     'dark-esports', 'frost-broadcast', 'black-gold', 'mist-blue', 'glacier-blue'
@@ -4340,9 +4340,22 @@ function createDefaultKeyMappingSettings() {
             teamSyncCanUndo: false,
             teamSyncSupported: true,
             teamSyncPushSupported: false,
+            teamSyncBidirectionalSupported: false,
+            remoteControlSupported: false,
             teamSyncSubscribed: false,
+            teamSyncClientWriteAllowed: false,
             teamSyncAutoReceive: false,
-            teamSyncLastAutoResult: ''
+            teamSyncAllowClientWrite: true,
+            teamSyncAutoSend: false,
+            serverSilentMode: true,
+            teamSyncLastAutoResult: '',
+            remoteTelemetryValid: false,
+            remoteMonitoring: false,
+            remoteStartPending: false,
+            remoteOcrReady: false,
+            remoteWindowFound: false,
+            remoteDeathAlgorithm: 0,
+            remoteRecentEventCount: 0
         },
         slots: Array.from({ length: KEY_MAPPING_SLOT_COUNT }, (_, index) => ({
             index,
@@ -4396,22 +4409,23 @@ function sendKeyLanCommand(action, payload = {}) {
 }
 
 function keyLanStatusText(lan) {
-    if (lan.role === 'standalone') return lan.isAdmin ? '单机模式 · 管理员权限' : '单机模式 · 需要管理员权限读取 DNF';
+    if (lan.role === 'standalone') return '单机模式（本机采集与控制）';
     const labels = {
         starting: '正在启动',
-        listening: '等待客户端连接',
-        connecting: '正在连接',
+        listening: '等待客户端（推流机）连接',
+        connecting: '正在连接采集端服务器',
         connected: `已连接${lan.remoteDeviceName ? ` · ${lan.remoteDeviceName}` : ''}`,
         reconnecting: '连接已断开，2 秒后重连',
         stopped: '未启动',
         bind_failed: '启动失败：端口可能被占用',
         socket_failed: '网络初始化失败',
         rejected_pair_code: '配对码错误',
-        rejected_busy: '服务器忙',
-        rejected_version: '协议版本不一致'
+        rejected_busy: '服务器已有其他客户端连接',
+        rejected_version: '协议版本不一致',
+        rejected_non_lan: '仅允许局域网私网 IP 连接'
     };
-    if (lan.discovering) return '正在搜索局域网服务器';
-    return labels[lan.status] || (lan.role === 'server' ? '服务器未启动' : '客户端未连接');
+    if (lan.discovering) return '正在搜索局域网采集服务器';
+    return labels[lan.status] || (lan.role === 'server' ? '采集服务器未启动' : '客户端未连接');
 }
 
 function showKeyMappingAdminPrompt(message) {
@@ -4519,8 +4533,11 @@ function renderKeyLanPanel() {
     const autoReceive = document.getElementById('team-sync-auto-receive');
     const allowWriteWrap = document.getElementById('key-team-allow-write-wrap');
     const allowWrite = document.getElementById('team-sync-allow-client-write');
+    const silentWrap = document.getElementById('lan-server-silent-wrap');
+    const silentToggle = document.getElementById('lan-server-silent-mode');
     const autoSendWrap = document.getElementById('key-team-auto-send-wrap');
     const autoSend = document.getElementById('team-sync-auto-send');
+    const telemetryStatus = document.getElementById('lan-remote-telemetry-status');
     const syncActions = document.getElementById('key-team-sync-actions');
     const syncButton = document.getElementById('btn-key-team-sync');
     const undoButton = document.getElementById('btn-key-team-undo-sync');
@@ -4529,6 +4546,7 @@ function renderKeyLanPanel() {
     const isServer = lan.role === 'server';
     if (autoWrap) autoWrap.hidden = !isClient;
     if (allowWriteWrap) allowWriteWrap.hidden = !isServer;
+    if (silentWrap) silentWrap.hidden = !isServer;
     if (autoSendWrap) autoSendWrap.hidden = !isClient;
     if (syncActions) syncActions.hidden = !isClient;
     if (autoReceive) {
@@ -4538,6 +4556,31 @@ function renderKeyLanPanel() {
     if (allowWrite) {
         allowWrite.checked = lan.teamSyncAllowClientWrite === true;
         allowWrite.disabled = !isServer;
+    }
+    if (silentToggle) {
+        silentToggle.checked = lan.serverSilentMode !== false;
+        silentToggle.disabled = !isServer;
+    }
+    if (telemetryStatus) {
+        if (isServer) {
+            telemetryStatus.textContent = lan.running
+                ? `采集端运行中（权威数据源）：本机负责 DNF 画面采集与 OCR${lan.serverSilentMode !== false ? ' · 静默模式已开启（静音且隐藏本机展示窗）' : ''}。`
+                : '服务器端（游戏机）：启动后负责采集 DNF 画面并向推流机同步比分、击杀记录、血条与日志。';
+        } else if (isClient) {
+            if (lan.connected && lan.remoteTelemetryValid) {
+                const monText = lan.remoteMonitoring ? '识别中' : (lan.remoteStartPending ? 'OCR 启动中' : '待机未运行');
+                const ocrText = lan.remoteOcrReady ? 'OCR 就绪' : 'OCR 待启动';
+                const winText = lan.remoteWindowFound ? '已检测到 DNF 窗口' : '未检测到 DNF 窗口';
+                const algoText = lan.remoteDeathAlgorithm === 1 ? '打补丁红蓝' : '大X颜色个数';
+                telemetryStatus.textContent = `采集端状态：${monText} · ${ocrText} · ${winText} · 算法:${algoText} · 已同步 ${lan.remoteRecentEventCount || 0} 条击杀记录（本机已锁定禁用本地捕获与 OCR）。`;
+            } else if (lan.connected) {
+                telemetryStatus.textContent = '已连接采集端服务器，正在等待采集端状态同步（本机已锁定禁用本地捕获与 OCR）。';
+            } else {
+                telemetryStatus.textContent = '客户端（推流机 · 纯操控端）：已锁定禁用本地画面捕获与 OCR，连接采集端后可远程启停监控、修改阵容/比分并在本机输出 OBS。';
+            }
+        } else {
+            telemetryStatus.textContent = '单机模式：所有采集、OCR 与展示均在本机运行。';
+        }
     }
     if (autoSend) {
         autoSend.checked = lan.teamSyncAutoSend === true;
@@ -4936,21 +4979,30 @@ function applyStateFromServer(state) {
 
     isMonitoring = state.isMonitoring;
     isStartPending = !!state.isStartPending && !isMonitoring;
+    const incomingLan = state.keyMappingSettings?.lan || keyMappingSettings?.lan || {};
+    const isLanClient = incomingLan.role === 'client';
+    const isLanClientConnected = isLanClient && incomingLan.connected === true;
     const btnMonitor = document.getElementById('btn-monitor');
     btnMonitor.disabled = false;
     btnMonitor.removeAttribute('aria-busy');
     if (isMonitoring) {
-        btnMonitor.innerHTML = '🛑 停止';
+        btnMonitor.innerHTML = isLanClient ? '🛑 停止远程采集' : '🛑 停止';
         btnMonitor.className = 'ctrl-btn btn-monitor-stop';
+        btnMonitor.title = isLanClient ? '停止采集端服务器（游戏机）监控' : '';
     } else if (isStartPending) {
-        btnMonitor.innerHTML = '⏳ 开启OCR服务中...';
+        btnMonitor.innerHTML = isLanClient ? '⏳ 采集端启动OCR...' : '⏳ 开启OCR服务中...';
         btnMonitor.className = 'ctrl-btn btn-monitor-pending';
         btnMonitor.disabled = true;
         btnMonitor.setAttribute('aria-busy', 'true');
-        btnMonitor.title = 'OCR 服务正在启动中，请稍候...';
-    } else {
-        btnMonitor.innerHTML = '▶ 运行';
+        btnMonitor.title = isLanClient ? '采集端服务器的 OCR 服务正在启动中，请稍候...' : 'OCR 服务正在启动中，请稍候...';
+    } else if (isLanClient && !isLanClientConnected) {
+        btnMonitor.innerHTML = '🔗 待连采集端';
         btnMonitor.className = 'ctrl-btn btn-monitor-start';
+        btnMonitor.title = '当前为双机客户端（操控端），已禁用本地 OCR；请先在「更多 → 双机协同」中连接采集端服务器。';
+    } else {
+        btnMonitor.innerHTML = isLanClient ? '▶ 远程运行' : '▶ 运行';
+        btnMonitor.className = 'ctrl-btn btn-monitor-start';
+        btnMonitor.title = isLanClient ? '远程启动采集端服务器（游戏机）监控' : '';
     }
     syncKillDisplayToggle(state);
 
@@ -5035,8 +5087,17 @@ function applyStateFromServer(state) {
     isProMode = state.isMfcVisible;
     const btnPro = document.getElementById('btn-pro');
     if (btnPro) {
-        btnPro.innerHTML = isProMode ? '🙈 隐藏专业' : '👑 专业模式';
-        btnPro.style.background = isProMode ? '#3a1a52' : '#5a2a82';
+        if (isLanClient) {
+            btnPro.innerHTML = '🔒 采集端专属';
+            btnPro.disabled = true;
+            btnPro.style.background = '#333846';
+            btnPro.title = '双机客户端（操控端）已禁用本地画面采集与专业校准，请在服务器端（游戏机）使用。';
+        } else {
+            btnPro.disabled = false;
+            btnPro.innerHTML = isProMode ? '🙈 隐藏专业' : '👑 专业模式';
+            btnPro.style.background = isProMode ? '#3a1a52' : '#5a2a82';
+            btnPro.title = '';
+        }
     }
 
     const btnAuth = document.getElementById('btn-auth');
@@ -7562,8 +7623,13 @@ document.getElementById('btn-monitor').addEventListener('click', () => {
         applyRealtimeReadOnlyState();
         return;
     }
+    const lan = keyMappingSettings?.lan;
+    if (lan?.role === 'client' && !lan.connected) {
+        showAlert('当前为双机客户端（操控端），已禁用本地画面采集与 OCR。<br><br>请先打开「更多 → 双机协同」连接游戏机采集端服务器后再点击远程运行。');
+        return;
+    }
     if (isStartPending && !isMonitoring) {
-        showAlert('OCR 服务正在启动中，请稍候...');
+        showAlert(lan?.role === 'client' ? '采集端 OCR 服务正在启动中，请稍候...' : 'OCR 服务正在启动中，请稍候...');
         return;
     }
 
@@ -7575,7 +7641,7 @@ document.getElementById('btn-monitor').addEventListener('click', () => {
 
     if (!isMonitoring && deathXAlgorithm === 1 && !deathPatchInstalled) {
         const msg = `⚠️ 当前选择的是【打补丁红蓝判断】。<br><br>` +
-            `开始监控前需要把 EXE 同目录下的 <b>sprite(击杀大XX).NPK</b> 复制到游戏的 <b>ImagePacks2</b> 文件夹。<br><br>` +
+            `开始监控前需要把${lan?.role === 'client' ? '采集端服务器（游戏机）' : ''} EXE 同目录下的 <b>sprite(击杀大XX).NPK</b> 复制到游戏的 <b>ImagePacks2</b> 文件夹。<br><br>` +
             `请先关闭游戏客户端；如果游戏正在运行，复制后也需要重新上游戏才会生效。<br><br>` +
             `点击【确定】开始自动打补丁并继续监控；点击【取消】则不打补丁，也不会开始监控。`;
         showConfirm(msg, (ok) => {
@@ -7778,6 +7844,11 @@ document.getElementById('team-sync-allow-client-write')?.addEventListener('chang
     keyMappingSettings.lan.teamSyncAllowClientWrite = this.checked;
     renderKeyLanPanel();
     sendKeyLanCommand('cmd_set_team_sync_allow_client_write', { enabled: this.checked });
+});
+document.getElementById('lan-server-silent-mode')?.addEventListener('change', function () {
+    keyMappingSettings.lan.serverSilentMode = this.checked;
+    renderKeyLanPanel();
+    sendKeyLanCommand('cmd_set_lan_server_silent_mode', { enabled: this.checked });
 });
 document.getElementById('team-sync-auto-send')?.addEventListener('change', function () {
     const enabled = this.checked;
@@ -8333,13 +8404,19 @@ setTimeout(() => scheduleLayoutFit(true, 'startup-300ms'), 300);
 
     rdDecorateButton(document.getElementById('btn-monitor'), text => {
         if (text.includes('实时同步')) return `${rdIcon('lock')}<span>实时同步中</span>`;
+        if (text.includes('待连')) return `${rdIcon('lock')}<span>待连采集端</span>`;
+        if (text.includes('采集端启动')) return `${rdIcon('wait')}<span>采集端启动OCR…</span>`;
         if (text.includes('OCR') || text.includes('开启')) return `${rdIcon('wait')}<span>OCR 启动中…</span>`;
+        if (text.includes('停止远程')) return `${rdIcon('stop')}<span>停止远程采集</span>`;
         if (text.includes('停止')) return `${rdIcon('stop')}<span>停止识别</span>`;
+        if (text.includes('远程运行')) return `${rdIcon('play')}<span>远程开始识别</span>`;
         return `${rdIcon('play')}<span>开始识别</span>`;
     });
 
-    rdDecorateButton(document.getElementById('btn-pro'), text =>
-        text.includes('隐藏') ? `${rdIcon('eye-off')}<span>隐藏专业</span>` : `${rdIcon('crown')}<span>专业模式</span>`);
+    rdDecorateButton(document.getElementById('btn-pro'), text => {
+        if (text.includes('采集端专属')) return `${rdIcon('lock')}<span>仅采集端可用</span>`;
+        return text.includes('隐藏') ? `${rdIcon('eye-off')}<span>隐藏专业</span>` : `${rdIcon('crown')}<span>专业模式</span>`;
+    });
 
     rdDecorateButton(document.getElementById('btn-auth'), (text, btn) => {
         const color = (btn.style.color || '').replace(/\s/g, '').toLowerCase();
@@ -8448,7 +8525,19 @@ setTimeout(() => scheduleLayoutFit(true, 'startup-300ms'), 300);
         } else {
             rdRunningSince = 0;
         }
-        const text = { running: '识别中', pending: 'OCR 启动中', locked: '实时同步中', stopped: '未运行' }[state];
+        const lan = keyMappingSettings?.lan;
+        const isLanClient = lan?.role === 'client';
+        const isLanServer = lan?.role === 'server' && lan?.running;
+        let text = { running: '识别中', pending: 'OCR 启动中', locked: '实时同步中', stopped: '未运行' }[state];
+        if (isLanClient) {
+            if (!lan.connected) {
+                text = '双机未连采集端';
+            } else {
+                text = { running: '远程识别中', pending: '采集端OCR启动中', locked: '实时同步中', stopped: '远程未运行' }[state];
+            }
+        } else if (isLanServer) {
+            text = `${text} · 采集端`;
+        }
         const pill = document.getElementById('rd-status');
         if (pill) pill.dataset.state = state;
         const label = document.getElementById('rd-status-text');
@@ -8459,7 +8548,7 @@ setTimeout(() => scheduleLayoutFit(true, 'startup-300ms'), 300);
         const sb = document.getElementById('rd-sb-state');
         if (sb) sb.dataset.state = state;
         const sbText = document.getElementById('rd-sb-state-text');
-        if (sbText) sbText.textContent = `识别：${text}`;
+        if (sbText) sbText.textContent = isLanClient ? `双机控制：${text}` : `识别：${text}`;
 
         const theme = document.documentElement.dataset.theme;
         document.querySelectorAll('#rd-theme-switch [data-rd-theme]').forEach(button => {

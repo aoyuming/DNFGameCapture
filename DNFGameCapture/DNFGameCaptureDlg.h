@@ -58,7 +58,7 @@ struct PlayerIdentityGroupRecord {
 #pragma comment(lib, "urlmon.lib")
 
 // 定义你当前软件的版本号，以及你服务器上 update.txt 的网址  
-#define CURRENT_VERSION L"6.0.2"    //当前版本号
+#define CURRENT_VERSION L"6.1.0"    //当前版本号
 #define BRIDGE_VERSION  L"2.3.4" //桥接更新版本号
 #define UPDATE_CHECK_URL_V1 L"https://dnf-capture-update.oss-cn-beijing.aliyuncs.com/update.txt"//第一版单EXE更新版本地址
 #define UPDATE_CHECK_URL_V2 L"https://dnf-capture-update.oss-cn-beijing.aliyuncs.com/update_v2.txt"
@@ -379,7 +379,24 @@ private:
     void NotifyKeyMappingAdminRequired(const CString& reason);
     CString GetKeyMappingLanDeviceName() const;
     std::string BuildTeamSyncSnapshotPayload();
-    std::string BuildTeamSyncSnapshotPayloadUnlocked();
+    std::string BuildTeamSyncSnapshotPayloadUnlocked(bool includeLanExtras = false);
+    std::string BuildLanTeamSyncSnapshotPayload();
+    nlohmann::json BuildLanCaptureTelemetryJson();
+    void PushLanCaptureTelemetry(bool immediate = false);
+    void ApplyLanRemoteTelemetry(const nlohmann::json& telemetry);
+    void ClearLanRemoteTelemetry();
+    bool IsLanRemoteControllerMode() const;
+    bool IsLanServerSilentCaptureActive() const;
+    void ApplyLanServerSilentVoicePolicy();
+    void StopLocalCaptureAndOcrForClientMode();
+    void RecordLanSceneSyncOp(const std::string& op,
+        const std::string& killer = {}, const std::string& victim = {});
+    void NotifyStartGuardOrRemote(const CString& message,
+        const wchar_t* dialogTitle, const char* noticeKind = "start_guard");
+    bool SendLanRemoteControlCommand(const std::string& action,
+        const nlohmann::json& payload = nlohmann::json::object(),
+        bool includeRosterSnapshot = false);
+    void HandleLanRemoteCommandOnServer(const nlohmann::json& message);
     void LoadCloudMatchSettings();
     bool SaveCloudMatchSettings();
     bool SaveCloudMatchSettingsForRoomIdentity(const std::string& roomIdOverride,
@@ -439,7 +456,8 @@ private:
         CString& errorMessage, bool automatic = false, bool preserveLocalFlip = false,
         std::uint64_t* appliedEpoch = nullptr, bool exactRestore = false,
         const wchar_t* historyLabel = nullptr,
-        const wchar_t* historySource = nullptr);
+        const wchar_t* historySource = nullptr,
+        bool syncRecentEvents = false);
     bool RefreshAfterTeamSyncApply();
     bool RefreshAfterMatchHistoryApply();
     void ClearTeamSyncState();
@@ -503,6 +521,9 @@ private:
     bool TryAutoCropBlackBars(HBITMAP& hBmp, int& w, int& h, const wchar_t* sourceTag);
     void RequestBlackBarCropDetection(const CString& reason);
     void ResetFrameHistory();
+    void ClearOcrRecordBitmaps();
+    void ReleaseMonitoringBuffersOnStop();
+    void ReleaseIdleCaptureResources();
 
     int m_nBlankFrameCount = 0;
     bool m_bAlreadyPrompted = false;
@@ -756,12 +777,48 @@ private:
     nlohmann::json m_teamSyncBackupSnapshot;
     bool m_teamSyncBackupAvailable = false;
     bool m_teamSyncAutoReceive = false;
-    bool m_teamSyncAllowClientWrite = false;
+    bool m_teamSyncAllowClientWrite = true;
     bool m_teamSyncAutoSend = false;
+    bool m_lanServerSilentMode = true;
     std::uint64_t m_teamSyncLastAutoRevision = 0;
     CString m_teamSyncLastAutoResult;
     int m_teamSyncEventBoundaryId = 0;
     int m_teamSyncBackupEventBoundaryId = 0;
+
+    std::uint64_t m_lanSceneSyncSeq = 0;
+    std::string m_lanSceneSyncOp;
+    std::string m_lanSceneSyncKiller;
+    std::string m_lanSceneSyncVictim;
+    std::uint64_t m_lanLastAppliedSceneSyncSeq = 0;
+
+    bool m_lanExecutingRemoteCmd = false;
+    bool m_lanRemoteCmdFailed = false;
+    std::string m_lanRemoteCmdFailCode;
+    std::string m_lanRemoteCmdFailMessage;
+
+    struct LanRemoteTelemetryState {
+        bool valid = false;
+        bool monitoring = false;
+        bool startPending = false;
+        bool ocrReady = false;
+        bool windowFound = false;
+        int deathAlgorithm = 0;
+        bool deathPatchInstalled = false;
+        int hpLeft = -1;
+        int hpRight = -1;
+        int roundNo = 0;
+        bool roundActive = false;
+        int roundStart[2] = { -1, -1 };
+        int roundEnd[2] = { -1, -1 };
+        int roundLow[2] = { -1, -1 };
+        int roundWinner = -1;
+        DWORD roundStartTick = 0;
+        DWORD roundEndTick = 0;
+        int recentEventCount = 0;
+        nlohmann::json matchHistory;
+    };
+    mutable std::mutex m_lanRemoteTelemetryMutex;
+    LanRemoteTelemetryState m_lanRemoteTelemetry;
 
     CloudMatchClient m_cloudMatchClient;
     CString m_cloudMatchServerUrl;

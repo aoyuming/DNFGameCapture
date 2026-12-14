@@ -7,7 +7,12 @@ CameraCapture::CameraCapture() {
 
 CameraCapture::~CameraCapture() {
     StopCapture();
-    if (m_latestBmp) DeleteObject(m_latestBmp);
+    if (m_latestBmp) {
+        DeleteObject(m_latestBmp);
+        m_latestBmp = nullptr;
+    }
+    m_pReader = nullptr;
+    m_pMediaSource = nullptr;
     MFShutdown();
 }
 

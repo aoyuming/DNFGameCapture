@@ -14,12 +14,15 @@ namespace
 {
     constexpr int kProtocolVersion = 1;
     constexpr unsigned int kMaximumActiveMask = 0x3FFF;
-    constexpr unsigned int kMaximumPayloadBytes = 65536;
+    constexpr unsigned int kMaximumPayloadBytes = 262144;
     constexpr int kStateHeartbeatMs = 250;
-    constexpr int kServerHeartbeatTimeoutMs = 1000;
+    constexpr int kServerHeartbeatTimeoutMs = 1500;
     constexpr int kReconnectIntervalMs = 2000;
-    constexpr int kSocketPollMs = 50;
-    constexpr int kTeamSyncDebounceMs = 200;
+    constexpr int kSocketPollMs = 25;
+    constexpr int kTeamSyncDebounceMs = 50;
+    constexpr int kTelemetryThrottleMs = 80;
+    constexpr size_t kMaxPendingRemoteCommands = 32;
+    constexpr size_t kMaxServerOutboundMessages = 64;
     constexpr char kDiscoveryRequest[] = "dnf-key-mapping-discover";
 
     using Clock = std::chrono::steady_clock;
@@ -59,6 +62,19 @@ namespace
         char text[INET_ADDRSTRLEN] = {};
         if (!::inet_ntop(AF_INET, &address.sin_addr, text, sizeof(text))) return {};
         return text;
+    }
+
+    bool IsPrivateOrLoopbackIPv4(const sockaddr_in& address)
+    {
+        const std::uint32_t ip = ::ntohl(address.sin_addr.s_addr);
+        const std::uint8_t a = static_cast<std::uint8_t>((ip >> 24) & 0xFF);
+        const std::uint8_t b = static_cast<std::uint8_t>((ip >> 16) & 0xFF);
+        if (a == 127) return true;                      // 127.0.0.0/8 loopback
+        if (a == 10) return true;                       // 10.0.0.0/8 private
+        if (a == 172 && b >= 16 && b <= 31) return true;// 172.16.0.0/12 private
+        if (a == 192 && b == 168) return true;          // 192.168.0.0/16 private
+        if (a == 169 && b == 254) return true;          // 169.254.0.0/16 link-local
+        return false;
     }
 }
 
@@ -138,6 +154,103 @@ void KeyMappingLanService::CompleteTeamSyncProposal(const std::string& sourceId,
     m_teamSyncProposalResults.push_back({ sourceId, proposalId, accepted, reason });
 }
 
+unsigned int KeyMappingLanService::SendRemoteCommand(const std::string& action,
+    const std::string& payloadJson, std::string& error)
+{
+    error.clear();
+    const KeyMappingLanStatusSnapshot status = GetStatusSnapshot();
+    if (status.role != KeyMappingLanRole::client) {
+        error = "remote command requires client role";
+        return 0;
+    }
+    if (!status.connected) {
+        error = "not connected to server";
+        return 0;
+    }
+    if (!status.remoteControlSupported) {
+        error = "server does not support remote control";
+        return 0;
+    }
+    if (!status.teamSyncClientWriteAllowed) {
+        error = "write_not_allowed";
+        return 0;
+    }
+    if (action.empty()) {
+        error = "invalid_action";
+        return 0;
+    }
+    unsigned int cmdId = m_nextRemoteCommandId.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (cmdId == 0) cmdId = m_nextRemoteCommandId.fetch_add(1, std::memory_order_acq_rel) + 1;
+    {
+        std::lock_guard<std::mutex> lock(m_remoteCommandQueueMutex);
+        if (m_remoteCommandQueue.size() >= kMaxPendingRemoteCommands) {
+            error = "queue_full";
+            return 0;
+        }
+        m_remoteCommandQueue.push_back({ cmdId, action, payloadJson.empty() ? "{}" : payloadJson });
+    }
+    return cmdId;
+}
+
+void KeyMappingLanService::CompleteRemoteCommand(const std::string& sourceId,
+    unsigned int cmdId, bool ok, const std::string& code, const std::string& message)
+{
+    if (sourceId.empty() || cmdId == 0) return;
+    std::lock_guard<std::mutex> lock(m_remoteCommandAckMutex);
+    m_remoteCommandAcks.push_back({ sourceId, cmdId, ok, code, message });
+}
+
+void KeyMappingLanService::SetCaptureTelemetry(const std::string& telemetryJson, bool immediate)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_telemetryMutex);
+        if (m_captureTelemetry == telemetryJson && !immediate) return;
+        m_captureTelemetry = telemetryJson;
+    }
+    if (immediate) {
+        m_telemetryImmediate.store(true, std::memory_order_release);
+    }
+    m_telemetryRevision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void KeyMappingLanService::PushRemoteNotice(const std::string& kind, const std::string& message)
+{
+    if (message.empty()) return;
+    const std::string payload = json({
+        { "type", "remote_notice" },
+        { "version", kProtocolVersion },
+        { "kind", kind.empty() ? "start_guard" : kind },
+        { "message", message }
+    }).dump();
+    if (payload.size() > kMaximumPayloadBytes) return;
+    std::lock_guard<std::mutex> lock(m_serverOutboundMutex);
+    while (m_serverOutboundQueue.size() >= kMaxServerOutboundMessages) {
+        m_serverOutboundQueue.pop_front();
+    }
+    m_serverOutboundQueue.push_back({ payload });
+}
+
+void KeyMappingLanService::PushRemoteConsoleLogs(const std::string& logsJsonArray)
+{
+    if (logsJsonArray.empty()) return;
+    try {
+        const json logs = json::parse(logsJsonArray);
+        if (!logs.is_array() || logs.empty()) return;
+        const std::string payload = json({
+            { "type", "remote_console_logs" },
+            { "version", kProtocolVersion },
+            { "logs", logs }
+        }).dump();
+        if (payload.size() > kMaximumPayloadBytes) return;
+        std::lock_guard<std::mutex> lock(m_serverOutboundMutex);
+        while (m_serverOutboundQueue.size() >= kMaxServerOutboundMessages) {
+            m_serverOutboundQueue.pop_front();
+        }
+        m_serverOutboundQueue.push_back({ payload });
+    }
+    catch (...) {}
+}
+
 void KeyMappingLanService::SetRole(KeyMappingLanRole role)
 {
     StopNetwork();
@@ -148,6 +261,7 @@ void KeyMappingLanService::SetRole(KeyMappingLanRole role)
         m_status.status.clear();
         m_status.teamSyncPushSupported = role == KeyMappingLanRole::server;
         m_status.teamSyncBidirectionalSupported = role == KeyMappingLanRole::server;
+        m_status.remoteControlSupported = role == KeyMappingLanRole::server;
         m_status.teamSyncSubscribed = false;
         m_status.teamSyncClientWriteAllowed = role == KeyMappingLanRole::server &&
             m_teamSyncClientWriteAllowed.load(std::memory_order_acquire);
@@ -182,6 +296,7 @@ bool KeyMappingLanService::StartServer(unsigned short port, const std::string& p
         m_status.teamSyncSupported = true;
         m_status.teamSyncPushSupported = true;
         m_status.teamSyncBidirectionalSupported = true;
+        m_status.remoteControlSupported = true;
         m_status.teamSyncSubscribed = false;
         m_status.teamSyncClientWriteAllowed =
             m_teamSyncClientWriteAllowed.load(std::memory_order_acquire);
@@ -235,6 +350,7 @@ bool KeyMappingLanService::StartClient(const std::string& address, unsigned shor
         m_status.teamSyncSupported = false;
         m_status.teamSyncPushSupported = false;
         m_status.teamSyncBidirectionalSupported = false;
+        m_status.remoteControlSupported = false;
         m_status.teamSyncSubscribed = false;
         m_status.teamSyncClientWriteAllowed = false;
         m_status.teamSyncAutoSend = m_teamSyncAutoSend.load(std::memory_order_acquire);
@@ -300,12 +416,25 @@ void KeyMappingLanService::StopNetwork()
         m_teamSyncProposalResults.clear();
     }
     {
+        std::lock_guard<std::mutex> lock(m_remoteCommandQueueMutex);
+        m_remoteCommandQueue.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_remoteCommandAckMutex);
+        m_remoteCommandAcks.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_serverOutboundMutex);
+        m_serverOutboundQueue.clear();
+    }
+    {
         std::lock_guard<std::mutex> lock(m_statusMutex);
         m_status.running = false;
         m_status.connected = false;
         m_status.reconnecting = false;
         m_status.teamSyncPushSupported = false;
         m_status.teamSyncBidirectionalSupported = false;
+        m_status.remoteControlSupported = false;
         m_status.teamSyncSubscribed = false;
         m_status.teamSyncClientWriteAllowed = false;
         m_status.remoteDeviceName.clear();
@@ -612,6 +741,8 @@ void KeyMappingLanService::ServerThreadMain()
     std::uint64_t lastPushedRevision = 0;
     std::uint64_t pendingPushRevision = m_teamSyncRevision.load(std::memory_order_acquire);
     unsigned int sentWritePolicyGeneration = 0;
+    std::uint64_t lastSentTelemetryRevision = 0;
+    auto lastTelemetrySentAt = Clock::now() - std::chrono::milliseconds(kTelemetryThrottleMs);
     auto acceptedAt = Clock::now();
     auto lastHeartbeat = Clock::now();
     auto lastPing = Clock::now();
@@ -728,15 +859,24 @@ void KeyMappingLanService::ServerThreadMain()
         }
 
         if (FD_ISSET(listenSocket, &readSet)) {
-            SOCKET incoming = ::accept(listenSocket, nullptr, nullptr);
+            sockaddr_in peerAddr{};
+            int peerLen = sizeof(peerAddr);
+            SOCKET incoming = ::accept(listenSocket, reinterpret_cast<sockaddr*>(&peerAddr), &peerLen);
             if (incoming != INVALID_SOCKET) {
-                SetSocketTimeouts(incoming, 1200);
-                SetSocketNoDelay(incoming);
-                if (clientSocket != INVALID_SOCKET) {
+                if (!IsPrivateOrLoopbackIPv4(peerAddr)) {
+                    SetSocketTimeouts(incoming, 200);
+                    SendJsonFrame(incoming, json({
+                        { "type", "rejected" }, { "reason", "non_lan" }
+                    }).dump());
+                    ::shutdown(incoming, SD_SEND);
+                    ::closesocket(incoming);
+                }
+                else if (clientSocket != INVALID_SOCKET) {
+                    SetSocketTimeouts(incoming, 250);
+                    SetSocketNoDelay(incoming);
                     // Read the pending hello before closing. Closing a Windows
                     // socket with unread inbound data can emit RST and discard
                     // the queued rejection frame on the client side.
-                    SetSocketTimeouts(incoming, 250);
                     std::string ignoredHello;
                     ReceiveJsonFrame(incoming, ignoredHello);
                     SendJsonFrame(incoming, json({
@@ -746,6 +886,8 @@ void KeyMappingLanService::ServerThreadMain()
                     ::closesocket(incoming);
                 }
                 else {
+                    SetSocketTimeouts(incoming, 1200);
+                    SetSocketNoDelay(incoming);
                     clientSocket = incoming;
                     paired = false;
                     activeClientId.clear();
@@ -753,6 +895,7 @@ void KeyMappingLanService::ServerThreadMain()
                     teamSyncSubscriptionId = 0;
                     lastPushedRevision = 0;
                     pushImmediately = false;
+                    lastSentTelemetryRevision = 0;
                     acceptedAt = Clock::now();
                     TrackSocket(m_connectionSocket, clientSocket);
                 }
@@ -803,7 +946,7 @@ void KeyMappingLanService::ServerThreadMain()
                                 { "serverId", startup.serverId },
                                 { "name", m_deviceName },
                                 { "capabilities", json::array({ "team_sync_v1", "team_sync_push_v1",
-                                    "team_sync_bidirectional_v1" }) }
+                                    "team_sync_bidirectional_v1", "remote_control_v1" }) }
                             }).dump());
                             const bool writeAllowed =
                                 m_teamSyncClientWriteAllowed.load(std::memory_order_acquire);
@@ -814,6 +957,11 @@ void KeyMappingLanService::ServerThreadMain()
                             }).dump());
                             sentWritePolicyGeneration =
                                 m_teamSyncWritePolicyGeneration.load(std::memory_order_acquire);
+                            lastSentTelemetryRevision = 0;
+                            {
+                                std::lock_guard<std::mutex> lock(m_serverOutboundMutex);
+                                m_serverOutboundQueue.clear();
+                            }
                             {
                                 std::lock_guard<std::mutex> lock(m_statusMutex);
                                 m_status.connected = true;
@@ -905,6 +1053,30 @@ void KeyMappingLanService::ServerThreadMain()
                             NotifyTeamSyncMessage(proposal.dump());
                         }
                     }
+                    else if (paired && type == "remote_cmd") {
+                        lastHeartbeat = Clock::now();
+                        const unsigned int cmdId = message.value("cmdId", 0u);
+                        const std::string action = message.value("action", std::string());
+                        const bool writeAllowed =
+                            m_teamSyncClientWriteAllowed.load(std::memory_order_acquire);
+                        const bool valid = message.value("version", 0) == kProtocolVersion &&
+                            cmdId != 0 && !action.empty() && payload.size() <= kMaximumPayloadBytes;
+                        if (!writeAllowed || !valid) {
+                            SendJsonFrame(clientSocket, json({
+                                { "type", "remote_cmd_ack" },
+                                { "version", kProtocolVersion },
+                                { "cmdId", cmdId },
+                                { "ok", false },
+                                { "code", writeAllowed ? "invalid_command" : "write_not_allowed" },
+                                { "message", writeAllowed ? "无效的远程操控指令。" : "服务器未开启允许客户端远程操控。" }
+                            }).dump());
+                        }
+                        else {
+                            json cmd = message;
+                            cmd["sourceId"] = activeClientId;
+                            NotifyTeamSyncMessage(cmd.dump());
+                        }
+                    }
                     else if (paired && type == "ping") {
                         lastHeartbeat = Clock::now();
                         SendJsonFrame(clientSocket, json({ { "type", "pong" } }).dump());
@@ -962,6 +1134,81 @@ void KeyMappingLanService::ServerThreadMain()
                 }
             }
             if (clientSocket == INVALID_SOCKET) continue;
+            std::deque<RemoteCommandAck> commandAcks;
+            {
+                std::lock_guard<std::mutex> lock(m_remoteCommandAckMutex);
+                commandAcks.swap(m_remoteCommandAcks);
+            }
+            for (const auto& ack : commandAcks) {
+                if (ack.sourceId != activeClientId) continue;
+                if (!SendJsonFrame(clientSocket, json({
+                    { "type", "remote_cmd_ack" },
+                    { "version", kProtocolVersion },
+                    { "cmdId", ack.cmdId },
+                    { "ok", ack.ok },
+                    { "code", ack.code },
+                    { "message", ack.message }
+                }).dump())) {
+                    CloseTrackedSocket(m_connectionSocket, clientSocket);
+                    clientSocket = INVALID_SOCKET;
+                    paired = false;
+                    activeClientId.clear();
+                    break;
+                }
+            }
+            if (clientSocket == INVALID_SOCKET) continue;
+            std::deque<OutboundServerMessage> outboundMessages;
+            {
+                std::lock_guard<std::mutex> lock(m_serverOutboundMutex);
+                outboundMessages.swap(m_serverOutboundQueue);
+            }
+            for (const auto& outbound : outboundMessages) {
+                if (!SendJsonFrame(clientSocket, outbound.payload)) {
+                    CloseTrackedSocket(m_connectionSocket, clientSocket);
+                    clientSocket = INVALID_SOCKET;
+                    paired = false;
+                    activeClientId.clear();
+                    break;
+                }
+            }
+            if (clientSocket == INVALID_SOCKET) continue;
+            const std::uint64_t currentTelemetryRevision =
+                m_telemetryRevision.load(std::memory_order_acquire);
+            const bool telemetryImmediate =
+                m_telemetryImmediate.load(std::memory_order_acquire);
+            if (currentTelemetryRevision != 0 &&
+                currentTelemetryRevision != lastSentTelemetryRevision &&
+                (telemetryImmediate || lastSentTelemetryRevision == 0 ||
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now - lastTelemetrySentAt).count() >= kTelemetryThrottleMs)) {
+                std::string telemetryPayload;
+                {
+                    std::lock_guard<std::mutex> lock(m_telemetryMutex);
+                    telemetryPayload = m_captureTelemetry;
+                }
+                if (!telemetryPayload.empty()) {
+                    try {
+                        const std::string frame = json({
+                            { "type", "capture_telemetry" },
+                            { "version", kProtocolVersion },
+                            { "revision", currentTelemetryRevision },
+                            { "telemetry", json::parse(telemetryPayload) }
+                        }).dump();
+                        if (frame.size() <= kMaximumPayloadBytes &&
+                            !SendJsonFrame(clientSocket, frame)) {
+                            CloseTrackedSocket(m_connectionSocket, clientSocket);
+                            clientSocket = INVALID_SOCKET;
+                            paired = false;
+                            activeClientId.clear();
+                            continue;
+                        }
+                    }
+                    catch (...) {}
+                }
+                lastSentTelemetryRevision = currentTelemetryRevision;
+                m_telemetryImmediate.store(false, std::memory_order_release);
+                lastTelemetrySentAt = now;
+            }
             const unsigned int writePolicyGeneration =
                 m_teamSyncWritePolicyGeneration.load(std::memory_order_acquire);
             if (writePolicyGeneration != sentWritePolicyGeneration) {
@@ -1081,6 +1328,7 @@ void KeyMappingLanService::ClientThreadMain()
                         m_status.teamSyncSupported = false;
                         m_status.teamSyncPushSupported = false;
                         m_status.teamSyncBidirectionalSupported = false;
+                        m_status.remoteControlSupported = false;
                         m_status.teamSyncSubscribed = false;
                         m_status.teamSyncClientWriteAllowed = false;
                         m_status.teamSyncAutoSend = m_teamSyncAutoSend.load(std::memory_order_acquire);
@@ -1092,6 +1340,9 @@ void KeyMappingLanService::ClientThreadMain()
                                 if (name == "team_sync_push_v1") m_status.teamSyncPushSupported = true;
                                 if (name == "team_sync_bidirectional_v1") {
                                     m_status.teamSyncBidirectionalSupported = true;
+                                }
+                                if (name == "remote_control_v1") {
+                                    m_status.remoteControlSupported = true;
                                 }
                             }
                         }
@@ -1217,6 +1468,40 @@ void KeyMappingLanService::ClientThreadMain()
                         }
                     }
 
+                    std::deque<PendingRemoteCommand> queuedCommands;
+                    {
+                        std::lock_guard<std::mutex> lock(m_remoteCommandQueueMutex);
+                        queuedCommands.swap(m_remoteCommandQueue);
+                    }
+                    bool commandSendFailed = false;
+                    for (const auto& cmd : queuedCommands) {
+                        try {
+                            const json cmdPayload = json::parse(cmd.payloadJson.empty() ? "{}" : cmd.payloadJson);
+                            const std::string frame = json({
+                                { "type", "remote_cmd" },
+                                { "version", kProtocolVersion },
+                                { "cmdId", cmd.cmdId },
+                                { "action", cmd.action },
+                                { "payload", cmdPayload }
+                            }).dump();
+                            if (frame.size() > kMaximumPayloadBytes || !SendJsonFrame(socket, frame)) {
+                                commandSendFailed = true;
+                                break;
+                            }
+                        }
+                        catch (...) {
+                            NotifyTeamSyncMessage(json({
+                                { "type", "remote_cmd_ack" },
+                                { "version", kProtocolVersion },
+                                { "cmdId", cmd.cmdId },
+                                { "ok", false },
+                                { "code", "invalid_payload" },
+                                { "message", "远程指令格式无效。" }
+                            }).dump());
+                        }
+                    }
+                    if (commandSendFailed) break;
+
                     const unsigned int requestedTeamSyncId =
                         m_teamSyncRequestId.load(std::memory_order_acquire);
                     if (m_teamSyncPending.load(std::memory_order_acquire) &&
@@ -1295,7 +1580,11 @@ void KeyMappingLanService::ClientThreadMain()
                                 }
                                 NotifyStateChanged();
                             }
-                            else if (type == "team_sync_propose_result") {
+                            else if (type == "team_sync_propose_result" ||
+                                type == "remote_cmd_ack" ||
+                                type == "capture_telemetry" ||
+                                type == "remote_notice" ||
+                                type == "remote_console_logs") {
                                 NotifyTeamSyncMessage(message.dump());
                             }
                             else if (type != "pong") {
@@ -1310,6 +1599,10 @@ void KeyMappingLanService::ClientThreadMain()
                 }
             }
             CloseTrackedSocket(m_connectionSocket, socket);
+            {
+                std::lock_guard<std::mutex> lock(m_remoteCommandQueueMutex);
+                m_remoteCommandQueue.clear();
+            }
             if (m_teamSyncPending.exchange(false, std::memory_order_acq_rel)) {
                 NotifyTeamSyncMessage(json({
                     { "type", "team_sync_error" },
@@ -1324,6 +1617,7 @@ void KeyMappingLanService::ClientThreadMain()
                 m_status.reconnecting = true;
                 m_status.status = "reconnecting";
                 m_status.teamSyncSubscribed = false;
+                m_status.remoteControlSupported = false;
                 m_status.remoteDeviceName.clear();
             }
             NotifyStateChanged();
@@ -1343,6 +1637,7 @@ void KeyMappingLanService::ClientThreadMain()
         m_status.teamSyncSubscribed = false;
         m_status.teamSyncPushSupported = false;
         m_status.teamSyncBidirectionalSupported = false;
+        m_status.remoteControlSupported = false;
         m_status.teamSyncClientWriteAllowed = false;
         m_status.remoteDeviceName.clear();
     }
