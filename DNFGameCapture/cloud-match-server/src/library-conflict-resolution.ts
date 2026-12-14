@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { PlayerEntity } from './player-library.js';
 
-export type ConflictResolutionKind = 'unique_name_target' | 'public_merge' | 'ambiguous';
+export type ConflictResolutionKind = 'unique_name_target' | 'new_name_target' | 'public_merge' | 'ambiguous';
 
 export interface ResolutionConflict {
   kind: 'names' | 'gameIds';
@@ -129,7 +129,12 @@ export function buildConflictResolutionGroups(input: {
       }
     }
     const nameReachableIds = new Set<string>();
-    const namePending = publicEntityIds.length === 1 ? [publicEntityIds[0]] : [];
+    const nameSeed = publicEntityIds.length === 1
+      ? publicEntityIds[0]
+      : publicEntityIds.length === 0 && component.length >= 2
+        ? component[0]
+        : undefined;
+    const namePending = nameSeed ? [nameSeed] : [];
     while (namePending.length > 0) {
       const entityId = namePending.pop()!;
       if (nameReachableIds.has(entityId)) continue;
@@ -141,7 +146,14 @@ export function buildConflictResolutionGroups(input: {
       ? 'public_merge'
       : hasNonTargetSource && isFullyNameConnected
         ? 'unique_name_target'
-        : 'ambiguous';
+        : publicEntityIds.length === 0 && component.length >= 2 && sources.length >= 2 && isFullyNameConnected
+          ? 'new_name_target'
+          : 'ambiguous';
+    const suggestedTargetEntityId = kind === 'unique_name_target'
+      ? publicEntityIds[0]
+      : kind === 'new_name_target'
+        ? component[0]
+        : undefined;
     const signed = {
       revision: input.revision,
       kind,
@@ -160,9 +172,7 @@ export function buildConflictResolutionGroups(input: {
       conflictNames,
       publicEntityIds,
       sources,
-      ...(kind === 'unique_name_target'
-        ? { suggestedTargetEntityId: publicEntityIds[0] }
-        : {}),
+      ...(suggestedTargetEntityId ? { suggestedTargetEntityId } : {}),
     });
   }
 

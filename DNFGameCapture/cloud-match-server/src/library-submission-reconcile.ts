@@ -14,28 +14,67 @@ const keys = (entity: PlayerEntity): Keys => ({
 export interface SubmissionReconciliation {
   submittedEntityId: string;
   entityId: string;
-  reason: 'entity_redirect';
+  reason: 'entity_redirect' | 'name_match';
 }
 
-/** Resolve only durable redirects; inference runs once on the complete publication projection. */
+/** Resolve durable redirects, unique public name/alias matches, and skip empty-shell entries without gameIds. */
 export function createSubmissionReconciler(existing: readonly PlayerEntity[], entityRedirects: readonly EntityRedirect[] = []) {
   const redirects = new Map(canonicalEntityRedirects(existing, entityRedirects).map(item => [item.fromEntityId, item.toEntityId]));
   const byId = new Map(existing.map(entity => [entity.entityId, keys(entity)]));
+  const publicOwnersByName = new Map<string, Set<string>>();
+  for (const entity of existing) {
+    for (const name of entity.names) {
+      const normalized = key(name);
+      const owners = publicOwnersByName.get(normalized) ?? new Set<string>();
+      owners.add(entity.entityId);
+      publicOwnersByName.set(normalized, owners);
+    }
+  }
 
   return (incoming: readonly PlayerEntity[]) => {
     const reconciliations: SubmissionReconciliation[] = [];
     const entityTargets: string[] = [];
     const merged = new Map<string, PlayerEntity>();
     const mergedKeys = new Map<string, Keys>();
+    let ignoredEmptyCount = 0;
+
     for (const source of incoming) {
       const entity: PlayerEntity = { entityId: source.entityId, names: canonicalizeIdentifiers(source.names),
         gameIds: canonicalizeIdentifiers(source.gameIds) };
-      const evidence = keys(entity);
+      const submittedEntityId = entity.entityId;
       const redirected = redirects.get(entity.entityId);
       if (redirected) {
-        reconciliations.push({ submittedEntityId: entity.entityId, entityId: redirected, reason: 'entity_redirect' });
+        reconciliations.push({ submittedEntityId, entityId: redirected, reason: 'entity_redirect' });
         entity.entityId = redirected;
+      } else if (!byId.has(entity.entityId)) {
+        // Small-circle auto-binding: if all matched names/aliases belong to one unique public player,
+        // bind directly to that public entityId instead of creating a duplicate-name conflict.
+        const matchedPublicIds = new Set<string>();
+        for (const name of entity.names) {
+          for (const ownerId of publicOwnersByName.get(key(name)) ?? []) {
+            matchedPublicIds.add(ownerId);
+          }
+        }
+        if (matchedPublicIds.size === 1) {
+          const onlyPublicId = [...matchedPublicIds][0];
+          reconciliations.push({ submittedEntityId, entityId: onlyPublicId, reason: 'name_match' });
+          entity.entityId = onlyPublicId;
+        }
       }
+
+      // Skip 0-gameId empty shells unless they add a brand-new alias to an existing public player.
+      if (entity.gameIds.length === 0) {
+        const existingPublic = byId.get(entity.entityId);
+        const addsNewAliasToPublic = existingPublic !== undefined &&
+          entity.names.some(name => !existingPublic.names.has(key(name)));
+        if (!addsNewAliasToPublic) {
+          entityTargets.push('');
+          ignoredEmptyCount++;
+          continue;
+        }
+      }
+
+      const evidence = keys(entity);
       entityTargets.push(entity.entityId);
       const previous = merged.get(entity.entityId);
       if (!previous) {
@@ -69,6 +108,7 @@ export function createSubmissionReconciler(existing: readonly PlayerEntity[], en
       return { entityId: entity.entityId, status, additions: added };
     });
     return { entities, entityTargets, entityChanges, reconciliations, rawEntityCount: incoming.length,
+      ignoredEmptyCount,
       matchedEntityCount: reconciliations.length, unchangedCount, addedEntityCount, updatedEntityCount, additions };
   };
 }

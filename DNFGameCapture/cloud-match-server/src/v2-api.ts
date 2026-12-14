@@ -123,20 +123,25 @@ function submissionSignature(entities: readonly PlayerEntity[], redirects: Reado
 
 function normalizeSubmittedEntities(
   entities: readonly SubmittedPlayerEntity[],
-  deviceId: string,
 ): PlayerEntity[] {
-  const unique = new Map<string, PlayerEntity>();
+  const merged = new Map<string, PlayerEntity>();
   for (const source of entities) {
     const names = canonicalizeIdentifiers(source.names), gameIds = canonicalizeIdentifiers(source.gameIds);
-    // Anonymous retries need stable source IDs, scoped to this device and this exact normalized group.
+    // Use a deterministic name-based ID for anonymous entries so multiple broadcasters adding the same
+    // new player share one entityId instead of creating per-device duplicate-name conflicts.
+    const primaryName = canonicalValues(names)[0] ?? '';
     const entityId = source.entityId ?? `player-${createHash('sha256')
-      .update(JSON.stringify(['submission-v1', deviceId, canonicalValues(names), canonicalValues(gameIds)]))
+      .update(JSON.stringify(['submission-v2-name', primaryName]))
       .digest('hex').slice(0, 24)}`;
-    const entity = { entityId, names, gameIds };
-    const signature = submissionSignature([entity], new Map());
-    if (!unique.has(signature)) unique.set(signature, entity);
+    const existing = merged.get(entityId);
+    if (!existing) {
+      merged.set(entityId, { entityId, names, gameIds });
+    } else {
+      existing.names = canonicalizeIdentifiers([...existing.names, ...names]);
+      existing.gameIds = canonicalizeIdentifiers([...existing.gameIds, ...gameIds]);
+    }
   }
-  return [...unique.values()];
+  return [...merged.values()];
 }
 
 function createPendingSignature(current: ReturnType<typeof listPlayerLibrary>, evidence: AutomaticIdentityEvidence) {
@@ -145,20 +150,20 @@ function createPendingSignature(current: ReturnType<typeof listPlayerLibrary>, e
     names: new Set(canonicalValues(entity.names)), gameIds: new Set(canonicalValues(entity.gameIds)),
   }]));
   return (entities: PlayerEntity[], projection?: ReturnType<typeof projectedLibrary>): string => {
-    if (new Set(entities.map(entity => entity.entityId)).size !== entities.length) return submissionSignature(entities, redirects);
-    const changed = entities.filter(entity => {
+    const reconciled = reconcileLibrarySubmission(current.entities, entities, current.entityRedirects).entities;
+    if (new Set(reconciled.map(entity => entity.entityId)).size !== reconciled.length) return submissionSignature(reconciled, redirects);
+    const changed = reconciled.filter(entity => {
       const previous = known.get(redirects.get(entity.entityId) ?? entity.entityId);
       return !previous || entity.names.some(value => !previous.names.has(identityKey(value))) ||
         entity.gameIds.some(value => !previous.gameIds.has(identityKey(value)));
     });
-    if (changed.length !== entities.length) {
-      projection ??= projectedLibrary(current.entities,
-        reconcileLibrarySubmission(current.entities, entities, current.entityRedirects).entities, evidence);
+    if (changed.length !== reconciled.length) {
+      projection ??= projectedLibrary(current.entities, reconciled, evidence);
       // Even a no-op row can trigger publication when every changed row is blocked in partial review.
       // Prune it only when the full projection cannot create redirects or new automatic evidence.
       if (!projection.automaticGroups.length) return submissionSignature(changed, redirects);
     }
-    return submissionSignature(entities, redirects);
+    return submissionSignature(reconciled, redirects);
   };
 }
 
@@ -446,7 +451,7 @@ export function createV2Api(options: V2ApiOptions): Router {
       }
       const session = (request as Request & { v2Session: SessionContext }).v2Session;
       const normalized = applyPlayerNamePolicy(
-        normalizeSubmittedEntities(parsed.data.entities, session.deviceId),
+        normalizeSubmittedEntities(parsed.data.entities),
         session.license.playerNamePolicy,
       );
       const result = options.db.transaction(() => {
@@ -454,24 +459,26 @@ export function createV2Api(options: V2ApiOptions): Router {
         if (!normalized.length) return { ok: true, status: 'no_changes', revision: current.revision,
           identifierConflictCount: 0, ownershipConflictCount: 0 };
         const analysis = reconcileLibrarySubmission(current.entities, normalized, current.entityRedirects);
+        const effectiveEntities = analysis.entities;
+        if (!effectiveEntities.length) return { ok: true, status: 'no_changes', revision: current.revision,
+          identifierConflictCount: 0, ownershipConflictCount: 0 };
         const evidence = readAutomaticIdentityEvidence(options.db);
-        const projection = projectedLibrary(current.entities, analysis.entities, evidence);
+        const projection = projectedLibrary(current.entities, effectiveEntities, evidence);
         const counts = { revision: current.revision,
           identifierConflictCount: projection.conflicts.filter(conflict => conflict.kind !== 'names').length,
           ownershipConflictCount: projection.conflicts.length };
-        if (new Set(normalized.map(entity => entity.entityId)).size === normalized.length &&
-          !analysis.addedEntityCount && !analysis.updatedEntityCount &&
+        if (!analysis.addedEntityCount && !analysis.updatedEntityCount &&
           !projection.conflicts.length && !projection.automaticGroups.length) {
           return { ok: true, status: 'no_changes', ...counts };
         }
         const signatureOf = createPendingSignature(current, evidence);
-        const pendingId = findPendingSubmission(options.db, session.deviceId, signatureOf(normalized, projection), signatureOf);
+        const pendingId = findPendingSubmission(options.db, session.deviceId, signatureOf(effectiveEntities, projection), signatureOf);
         if (pendingId !== undefined) return { ok: true, status: 'already_pending', submissionId: pendingId, ...counts };
-        // Check the current draft, never an original copy or a rejected/approved submission.
+        // Store reconciled non-empty entities so 0-gameId shells and already-matched names never pollute pending review.
         const inserted = options.db.prepare(
           `INSERT INTO player_library_submissions (device_id, payload_json, status, created_at)
            VALUES (?, ?, 'pending', ?)`,
-        ).run(session.deviceId, JSON.stringify({ entities: normalized } satisfies { entities: PlayerEntity[] }), options.now());
+        ).run(session.deviceId, JSON.stringify({ entities: effectiveEntities } satisfies { entities: PlayerEntity[] }), options.now());
         return { ok: true, status: 'pending_review', submissionId: Number(inserted.lastInsertRowid), ...counts };
       }).immediate();
       response.status(result.status === 'pending_review' ? 202 : 200).json(result);

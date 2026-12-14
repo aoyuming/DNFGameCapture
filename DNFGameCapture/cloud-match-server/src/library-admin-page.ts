@@ -171,6 +171,7 @@ export const LIBRARY_ADMIN_JS = String.raw`
     const conflictChoices = resolutionChoices();
     const checkedConflictCount = $('conflict-batch-list').querySelectorAll('input[type="checkbox"]:checked').length;
     $('btn-conflict-batch-safe-all').disabled = busy || !loaded || !conflictGroups.some(group => group.kind === 'unique_name_target' ||
+      group.kind === 'new_name_target' ||
       (group.kind === 'public_merge' && conflictBatchSelections.get(group.token)?.targetEntityId));
     $('btn-conflict-batch-clear').disabled = busy || !checkedConflictCount;
     $('btn-conflict-batch-cancel').disabled = busy;
@@ -348,7 +349,7 @@ export const LIBRARY_ADMIN_JS = String.raw`
     container.append(summary);
     if (active.reconciliations?.length) {
       const details = node('details', 'reconciliation-list'); details.append(node('summary', '', '身份归并 · ' + active.reconciliations.length));
-      const reasons = { entity_redirect: '已确认的公共实体合并' };
+      const reasons = { entity_redirect: '已确认的公共实体合并', name_match: '按名称/别名自动匹配已有公共选手' };
       const rows = node('div', 'reconciliation-rows');
       for (const item of active.reconciliations) rows.append(node('p', '', item.submittedEntityId + ' → ' + item.entityId + ' · ' + (reasons[item.reason] || item.reason)));
       details.append(rows); container.append(details);
@@ -477,8 +478,9 @@ export const LIBRARY_ADMIN_JS = String.raw`
       if (!check.checked) continue;
       const group = authorized.get(row.dataset.token);
       if (!group || group.kind === 'ambiguous') continue;
-      const targetEntityId = group.kind === 'unique_name_target' ? row.dataset.targetEntityId : row.querySelector('select')?.value;
-      const authorizedTarget = group.kind === 'unique_name_target'
+      const isAutoTarget = group.kind === 'unique_name_target' || group.kind === 'new_name_target';
+      const targetEntityId = isAutoTarget ? row.dataset.targetEntityId : row.querySelector('select')?.value;
+      const authorizedTarget = isAutoTarget
         ? targetEntityId === group.suggestedTargetEntityId
         : group.publicEntityIds.includes(targetEntityId);
       if (authorizedTarget && choices.length < CONFLICT_BATCH_GROUP_LIMIT) choices.push({ token: group.token, targetEntityId });
@@ -512,11 +514,13 @@ export const LIBRARY_ADMIN_JS = String.raw`
     const groups = currentConflictGroups();
     const provided = state.conflictResolutionStats || {};
     const uniqueCount = Number(provided.uniqueNameTargets) || groups.filter(group => group.kind === 'unique_name_target').length;
+    const newTargetCount = Number(provided.newNameTargets) || groups.filter(group => group.kind === 'new_name_target').length;
+    const safeTotalCount = uniqueCount + newTargetCount;
     const publicMergeCount = Number(provided.publicMerges) || groups.filter(group => group.kind === 'public_merge').length;
     const ambiguousCount = Number(provided.ambiguous) || groups.filter(group => group.kind === 'ambiguous').length;
     const preview = conflictBatchPreview();
-    const deferredSafeCount = Math.max(0, uniqueCount - CONFLICT_BATCH_GROUP_LIMIT);
-    $('conflict-batch-summary').textContent = '按名称可合并 ' + uniqueCount + ' 组（安全候选总数） · 当前批次已选择 ' +
+    const deferredSafeCount = Math.max(0, safeTotalCount - CONFLICT_BATCH_GROUP_LIMIT);
+    $('conflict-batch-summary').textContent = '按名称可合并 ' + safeTotalCount + ' 组（已有公共目标 ' + uniqueCount + '，新建选手 ' + newTargetCount + '） · 当前批次已选择 ' +
       preview.selectedGroupCount + ' 组 / 上限 ' + CONFLICT_BATCH_GROUP_LIMIT + ' 组 · 因上限延后 ' + deferredSafeCount +
       ' 组 · 已跳过 ' + (publicMergeCount + ambiguousCount) + ' 组（公共实体合并 ' + publicMergeCount + '，需要人工整理 ' +
       ambiguousCount + '）。关联待审投稿 ' + preview.submissionCount + ' 条 / 实体 ' + preview.sourceCount + ' 个 · 合并公共实体 ' +
@@ -525,14 +529,15 @@ export const LIBRARY_ADMIN_JS = String.raw`
   function renderConflictBatch() {
     const list = $('conflict-batch-list'), scroll = list.scrollTop;
     list.replaceChildren();
-    const kindLabels = { unique_name_target: '唯一名称目标', public_merge: '公共实体合并', ambiguous: '无法自动处理' };
+    const kindLabels = { unique_name_target: '唯一名称目标', new_name_target: '合并为新选手', public_merge: '公共实体合并', ambiguous: '无法自动处理' };
     for (const group of currentConflictGroups()) {
       const row = node('div', 'conflict-batch-row');
       row.setAttribute('role', 'listitem');
       row.dataset.token = group.token; row.dataset.kind = group.kind;
-      const defaultTarget = group.kind === 'unique_name_target' ? group.suggestedTargetEntityId || '' : '';
+      const isAutoTarget = group.kind === 'unique_name_target' || group.kind === 'new_name_target';
+      const defaultTarget = isAutoTarget ? group.suggestedTargetEntityId || '' : '';
       const saved = conflictBatchSelections.get(group.token) || { checked: false, targetEntityId: defaultTarget };
-      const targetEntityId = group.kind === 'unique_name_target' ? defaultTarget :
+      const targetEntityId = isAutoTarget ? defaultTarget :
         group.publicEntityIds.includes(saved.targetEntityId) ? saved.targetEntityId : '';
       row.dataset.targetEntityId = targetEntityId;
 
@@ -568,6 +573,9 @@ export const LIBRARY_ADMIN_JS = String.raw`
       if (group.kind === 'unique_name_target') {
         target = node('div', 'conflict-batch-target'); target.append(node('span', '', '保留公共选手'));
         target.append(node('div', 'conflict-batch-fixed', publicEntityLabel(targetEntityId)));
+      } else if (group.kind === 'new_name_target') {
+        target = node('div', 'conflict-batch-target'); target.append(node('span', '', '新建公共选手'));
+        target.append(node('div', 'conflict-batch-fixed', (group.conflictNames.join(' / ') || '新选手') + ' [' + targetEntityId + ']'));
       } else if (group.kind === 'public_merge') {
         target = node('label', 'conflict-batch-target'); target.append(node('span', '', '保留公共选手'));
         const select = node('select'); select.setAttribute('aria-label', '冲突组保留公共选手 ' + (group.conflictNames.join(' / ') || group.token));
@@ -604,11 +612,12 @@ export const LIBRARY_ADMIN_JS = String.raw`
     conflictBatchRevision = state.revision; conflictBatchSelections.clear();
     let selectedSafeCount = 0;
     for (const group of groups) {
-      const checked = group.kind === 'unique_name_target' && selectedSafeCount < CONFLICT_BATCH_GROUP_LIMIT;
+      const isAutoTarget = group.kind === 'unique_name_target' || group.kind === 'new_name_target';
+      const checked = isAutoTarget && selectedSafeCount < CONFLICT_BATCH_GROUP_LIMIT;
       if (checked) ++selectedSafeCount;
       conflictBatchSelections.set(group.token, {
         checked,
-        targetEntityId: group.kind === 'unique_name_target' ? group.suggestedTargetEntityId || '' : '',
+        targetEntityId: isAutoTarget ? group.suggestedTargetEntityId || '' : '',
       });
     }
     setConflictBatchError();
@@ -687,7 +696,10 @@ export const LIBRARY_ADMIN_JS = String.raw`
   $('btn-conflict-batch-safe-all').onclick = () => {
     const authorized = new Map(currentConflictGroups().map(group => [group.token, group]));
     const rows = [...$('conflict-batch-list').querySelectorAll('.conflict-batch-row')];
-    const eligibleRows = [...rows.filter(row => authorized.get(row.dataset.token)?.kind === 'unique_name_target'),
+    const eligibleRows = [...rows.filter(row => {
+        const kind = authorized.get(row.dataset.token)?.kind;
+        return kind === 'unique_name_target' || kind === 'new_name_target';
+      }),
       ...rows.filter(row => {
         const group = authorized.get(row.dataset.token), select = row.querySelector('select');
         return group?.kind === 'public_merge' && group.publicEntityIds.includes(select?.value);
@@ -735,7 +747,7 @@ export const LIBRARY_ADMIN_JS = String.raw`
         conflictBatchRevision = state.revision; conflictBatchSelections.clear();
         for (const group of currentConflictGroups()) conflictBatchSelections.set(group.token, {
           checked: false,
-          targetEntityId: group.kind === 'unique_name_target' ? group.suggestedTargetEntityId || '' : '',
+          targetEntityId: (group.kind === 'unique_name_target' || group.kind === 'new_name_target') ? group.suggestedTargetEntityId || '' : '',
         });
         renderConflictBatch(); message(conflictBatchStaleMessage, true); return;
       }

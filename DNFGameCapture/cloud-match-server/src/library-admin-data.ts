@@ -350,7 +350,7 @@ export function resolveAdminConflictGroups(db: Database.Database, revision: numb
     const selected = decisions.map(decision => {
       const group = available.get(decision.token);
       if (!group) throw new LibraryAdminError(409, 'stale_conflict_group');
-      const validTarget = group.kind === 'unique_name_target'
+      const validTarget = group.kind === 'unique_name_target' || group.kind === 'new_name_target'
         ? decision.targetEntityId === group.suggestedTargetEntityId
         : group.kind === 'public_merge' && group.publicEntityIds.includes(decision.targetEntityId);
       if (!validTarget) throw new LibraryAdminError(400, 'invalid_conflict_target');
@@ -358,6 +358,9 @@ export function resolveAdminConflictGroups(db: Database.Database, revision: numb
     });
 
     const publicIds = new Set(current.entities.map(entity => entity.entityId));
+    const newTargetIds = new Set(
+      selected.filter(({ group }) => group.kind === 'new_name_target').map(({ targetEntityId }) => targetEntityId),
+    );
     const targetById = new Map<string, string>();
     const selectedSourceKeys = new Set<string>();
     const manualTargets = new Set<string>();
@@ -377,7 +380,11 @@ export function resolveAdminConflictGroups(db: Database.Database, revision: numb
 
     const next = new Map(current.entities.map(entity => [entity.entityId, structuredClone(entity)]));
     const append = (targetEntityId: string, source: PlayerEntity) => {
-      const target = next.get(targetEntityId);
+      let target = next.get(targetEntityId);
+      if (!target && newTargetIds.has(targetEntityId)) {
+        target = { entityId: targetEntityId, names: [], gameIds: [] };
+        next.set(targetEntityId, target);
+      }
       if (!target) throw new LibraryAdminError(404, 'entity_not_found');
       next.set(targetEntityId, additiveEntities([target], [{ ...source, entityId: targetEntityId }])[0]);
     };
@@ -425,10 +432,11 @@ export function resolveAdminConflictGroups(db: Database.Database, revision: numb
       db.prepare(`INSERT OR IGNORE INTO player_library_submission_originals(submission_id,payload_json)
         VALUES(?,?)`).run(submission.id, row.payload_json);
       const accepted = new Set(acceptedIndexes);
-      const remaining = raw.entities.flatMap((entity, index) => accepted.has(index) ? [] : [{
-        ...entity,
-        entityId: entity.entityId ?? `submission-${submission.id}-${index}`,
-      }]);
+      const remaining = raw.entities.flatMap((entity, index) =>
+        (accepted.has(index) || submission.entityTargets[index] === '') ? [] : [{
+          ...entity,
+          entityId: entity.entityId ?? `submission-${submission.id}-${index}`,
+        }]);
       db.prepare(`UPDATE player_library_submissions
         SET payload_json=?,status=?,reviewed_at=?,review_reason=? WHERE id=?`).run(
         remaining.length ? JSON.stringify({ entities: remaining }) : row.payload_json,

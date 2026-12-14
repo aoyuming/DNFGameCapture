@@ -48,6 +48,7 @@ export function createLibraryAdminApi(db: Database.Database, now: () => number) 
       const conflictResolutionGroups = buildAdminConflictResolutionState(db, library, submissions).groups;
       const conflictResolutionStats = {
         uniqueNameTargets: conflictResolutionGroups.filter(group => group.kind === 'unique_name_target').length,
+        newNameTargets: conflictResolutionGroups.filter(group => group.kind === 'new_name_target').length,
         publicMerges: conflictResolutionGroups.filter(group => group.kind === 'public_merge').length,
         ambiguous: conflictResolutionGroups.filter(group => group.kind === 'ambiguous').length,
       };
