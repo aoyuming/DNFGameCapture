@@ -868,11 +868,6 @@ export const LICENSE_ADMIN_JS = String.raw`
     if (currentView === 'grouped') {
       const groups = buildGroups(visible);
       $('license-count-summary').textContent = '共 ' + groups.length + ' 个主播/设备组（涵盖 ' + visible.length + ' / ' + licenses.length + ' 张卡密）';
-      // 首次自动展开第一个多卡组，方便直接看到效果
-      if (!expandedGroups.size) {
-        const firstMulti = groups.find(g => g.items.length > 1);
-        if (firstMulti) expandedGroups.add(firstMulti.groupId);
-      }
       for (const g of groups) {
         const card = node('article', undefined, 'group-card');
         const isMulti = g.items.length > 1;

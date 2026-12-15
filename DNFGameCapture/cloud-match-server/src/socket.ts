@@ -1432,6 +1432,20 @@ export function registerCloudMatchSocketHandlers(
             snapshotRevision: stored.snapshot.clientRevision,
             snapshot: stored.snapshot,
           });
+          try {
+            recordSuccessfulSync(db, {
+              sourceDeviceId: target.deviceId,
+              sourceName: target.broadcasterName,
+              targetDeviceId: source.deviceId,
+              targetName: source.broadcasterName,
+              syncType: 'realtime',
+              snapshotRevision: stored.snapshot.clientRevision,
+              merged: true,
+              createdAt: now(),
+            });
+          } catch {
+            // 同步记录仅用于后台展示，不能影响已经建立的实时同步。
+          }
         }
         return { ok: true, relation, ...(requestId ? { requestId } : {}) };
       },
