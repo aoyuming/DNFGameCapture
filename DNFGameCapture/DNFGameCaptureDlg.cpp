@@ -129,6 +129,7 @@ struct DnfManualAliasDbSyncResult {
     std::uint64_t generation = 0;
     std::shared_ptr<std::atomic<bool>> lifetime;
     bool pull = false;
+    bool strictMirror = false;
     bool ok = false;
     std::string publicAliasDbJson;
     CString message;
@@ -6781,9 +6782,21 @@ static bool DnfWriteLicenseToRegistry(const CString& key)
     return rc == ERROR_SUCCESS;
 }
 
+static std::mutex g_cachedLicenseKeyMutex;
+static CString g_cachedLicenseKey;
+static bool g_cachedLicenseKeyLoaded = false;
+
+static void DnfUpdateCachedLicenseKey(const CString& key)
+{
+    std::lock_guard<std::mutex> lock(g_cachedLicenseKeyMutex);
+    g_cachedLicenseKey = key;
+    g_cachedLicenseKeyLoaded = true;
+}
+
 static bool DnfWriteLocalLicenseKey(const CString& key)
 {
     CString normalized = DnfNormalizeLicenseKey(key);
+    DnfUpdateCachedLicenseKey(normalized);
     bool fileOk = DnfWriteLicenseToFileAtomic(normalized);
     bool regOk = DnfWriteLicenseToRegistry(normalized);
 
@@ -6827,6 +6840,7 @@ static CString DnfReadLocalLicenseKey()
                 WriteMatchLog(L"[授权备份] license.txt 与注册表授权码不一致，普通启动按注册表优先，但覆盖 license.txt 失败。");
             }
         }
+        DnfUpdateCachedLicenseKey(regKey);
         return regKey;
     }
 
@@ -6840,11 +6854,22 @@ static CString DnfReadLocalLicenseKey()
             g_lastLicenseRepair = L"注册表缺失，自动补写失败";
             WriteMatchLog(L"[授权备份] 注册表授权码缺失，但自动补写失败。");
         }
+        DnfUpdateCachedLicenseKey(fileKey);
         return fileKey;
     }
 
     g_lastLicenseSource = L"无";
+    DnfUpdateCachedLicenseKey(L"");
     return L"";
+}
+
+static CString DnfGetCachedLocalLicenseKey()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_cachedLicenseKeyMutex);
+        if (g_cachedLicenseKeyLoaded) return g_cachedLicenseKey;
+    }
+    return DnfReadLocalLicenseKey();
 }
 
 bool CDNFGameCaptureDlg::TryActivateFromLicenseLease(const CString& normalizedKey,
@@ -7922,10 +7947,21 @@ static bool DnfAdminPublishV2PlayerLibrary(const CString& endpoint,
         const auto rev = reply.value("revision", 0ULL);
         const auto entCount = reply.value("entityCount", 0ULL);
         const auto gidCount = reply.value("gameIdCount", 0ULL);
-        resultMessage.Format(L"管理员已发布云端库（版本 v%llu，共 %llu 位选手 / %llu 个游戏ID，旧版已自动留存回滚快照）",
-            static_cast<unsigned long long>(rev),
-            static_cast<unsigned long long>(entCount),
-            static_cast<unsigned long long>(gidCount));
+        const std::string diffSummaryUtf8 = reply.value("diffSummary", std::string());
+        if (!diffSummaryUtf8.empty() && diffSummaryUtf8 != "无内容变化") {
+            const CString diffText = CA2W(diffSummaryUtf8.c_str(), CP_UTF8);
+            resultMessage.Format(L"管理员已发布云端库（版本 v%llu，共 %llu 位选手 / %llu 个游戏ID；本次变更：%s）",
+                static_cast<unsigned long long>(rev),
+                static_cast<unsigned long long>(entCount),
+                static_cast<unsigned long long>(gidCount),
+                diffText.GetString());
+        }
+        else {
+            resultMessage.Format(L"管理员已发布云端库（版本 v%llu，共 %llu 位选手 / %llu 个游戏ID，旧版已自动留存回滚快照）",
+                static_cast<unsigned long long>(rev),
+                static_cast<unsigned long long>(entCount),
+                static_cast<unsigned long long>(gidCount));
+        }
         return true;
     }
     const std::string code = reply.is_object() && reply.contains("code") && reply["code"].is_string() ?
@@ -7934,14 +7970,45 @@ static bool DnfAdminPublishV2PlayerLibrary(const CString& endpoint,
         resultMessage = L"当前卡密没有云端库管理员直写权限。";
         return false;
     }
+    if (code == "stale_revision") {
+        const auto serverRev = reply.value("serverRevision", 0ULL);
+        const auto localRev = reply.value("baseRevision", 0ULL);
+        resultMessage.Format(
+            L"发布被拦截：云端公共库已更新至 v%llu（本机仍停留在 v%llu）。\n为避免覆盖后台或他人的最新修改，请先点一次「同步云端库」后再发布。",
+            static_cast<unsigned long long>(serverRev),
+            static_cast<unsigned long long>(localRev));
+        return false;
+    }
     if (code == "ownership_conflict" && reply.contains("conflicts") && reply["conflicts"].is_array() && !reply["conflicts"].empty()) {
         const auto& first = reply["conflicts"][0];
         const std::string kind = first.value("kind", std::string());
         const std::string val = first.value("value", std::string());
         const CString valText = CA2W(val.c_str(), CP_UTF8);
-        resultMessage = kind == "gameIds"
-            ? (L"发布被拦截：游戏ID「" + valText + L"」被多位不同选手共用，请先修正重复后再发布。")
-            : (L"发布被拦截：选手名称「" + valText + L"」归属冲突，请先修正后再发布。");
+        CString ownersText;
+        if (first.contains("entityNames") && first["entityNames"].is_array()) {
+            for (const auto& item : first["entityNames"]) {
+                if (!item.is_string()) continue;
+                const std::string s = item.get<std::string>();
+                if (s.empty()) continue;
+                if (!ownersText.IsEmpty()) ownersText += L"、";
+                ownersText += L"【" + CString(CA2W(s.c_str(), CP_UTF8)) + L"】";
+            }
+        }
+        const size_t totalConflicts = reply["conflicts"].size();
+        CString countNote;
+        if (totalConflicts > 1) {
+            countNote.Format(L"（共检测到 %zu 处冲突）", totalConflicts);
+        }
+        if (kind == "gameIds") {
+            resultMessage = ownersText.IsEmpty()
+                ? (L"发布被拦截：游戏ID「" + valText + L"」被多位不同选手共用" + countNote + L"，请先修正重复后再发布。")
+                : (L"发布被拦截：游戏ID「" + valText + L"」同时绑定在 " + ownersText + L" 名下" + countNote + L"，请先合并同人选手或删除重复ID后再发布。");
+        }
+        else {
+            resultMessage = ownersText.IsEmpty()
+                ? (L"发布被拦截：选手名称「" + valText + L"」归属冲突" + countNote + L"，请先修正后再发布。")
+                : (L"发布被拦截：选手名称「" + valText + L"」与 " + ownersText + L" 归属冲突" + countNote + L"，请先修正后再发布。");
+        }
         return false;
     }
     resultMessage = L"发布云端库失败：" + CString(CA2W(code.c_str(), CP_UTF8));
@@ -9031,7 +9098,7 @@ LRESULT CDNFGameCaptureDlg::OnCloudProgress(WPARAM wParam, LPARAM lParam)
 
 void CDNFGameCaptureDlg::StartManualAliasDbSync(bool pull,
     const std::string& aliasDbPayload, int mainCount, int pairCount,
-    const std::string& deleteRequestsJson)
+    const std::string& deleteRequestsJson, bool strictMirror)
 {
     if (!pull && !m_playerNamePolicyReady) {
         const CString message = L"正在整理本机数字前缀选手，整理完成后才能投稿。";
@@ -9171,10 +9238,27 @@ void CDNFGameCaptureDlg::StartManualAliasDbSync(bool pull,
                 BroadcastStateToWeb();
                 return;
             }
+            if (m_cloudLibraryAdmin && librarySnapshot && !librarySnapshot->remoteRevisions.empty()) {
+                std::string ep = std::string(CW2A(serverEndpoint, CP_UTF8));
+                while (!ep.empty() && ep.back() == '/') ep.pop_back();
+                std::optional<std::uint64_t> matchedRev;
+                for (const auto& [k, v] : librarySnapshot->remoteRevisions) {
+                    std::string normK = k;
+                    while (!normK.empty() && normK.back() == '/') normK.pop_back();
+                    if (normK == ep) { matchedRev = v; break; }
+                }
+                if (matchedRev) {
+                    json payloadObj = json::parse(submitRequest, nullptr, false);
+                    if (payloadObj.is_object()) {
+                        payloadObj["baseRevision"] = *matchedRev;
+                        submitRequest = payloadObj.dump();
+                    }
+                }
+            }
         }
         const bool isLibraryAdmin = m_cloudLibraryAdmin;
         const bool isLibrarySubmitReview = m_cloudLibrarySubmitReview;
-        std::thread([notifyWindow, lifetime, generation, pull, keyUtf8,
+        std::thread([notifyWindow, lifetime, generation, pull, strictMirror, keyUtf8,
             hwidUtf8, submitRequest, containedNakedAliasCount, useServerAuthV2,
             serverEndpoint, serverSessionToken, serverDeviceId, v2Scope, submittedSignature,
             isLibraryAdmin, isLibrarySubmitReview]() {
@@ -9182,6 +9266,7 @@ void CDNFGameCaptureDlg::StartManualAliasDbSync(bool pull,
             result->generation = generation;
             result->lifetime = lifetime;
             result->pull = pull;
+            result->strictMirror = strictMirror;
             result->useServerAuthV2 = useServerAuthV2;
             result->v2Scope = v2Scope;
             result->submittedSignature = submittedSignature;
@@ -9305,6 +9390,14 @@ LRESULT CDNFGameCaptureDlg::OnAliasManualSyncResult(WPARAM wParam,
     if (m_playerLibraryStore && result->pull && result->ok && !result->libraryApplied) {
         int names = 0, ids = 0;
         const bool wasDirty = BuildAliasDbJsonPayload(names, ids) != m_aliasDbCloudBaselinePayload;
+        if (result->strictMirror) {
+            auto parsedPull = json::parse(result->publicAliasDbJson, nullptr, false);
+            if (parsedPull.is_object()) {
+                parsedPull["authoritativeCloud"] = true;
+                parsedPull["strictCloudMirror"] = true;
+                result->publicAliasDbJson = parsedPull.dump();
+            }
+        }
         auto pending = std::shared_ptr<DnfManualAliasDbSyncResult>(result.release());
         QueuePlayerLibraryImport(pending->publicAliasDbJson, [this, pending, wasDirty](const auto& committed) {
             pending->libraryApplied = true;
@@ -9346,9 +9439,9 @@ LRESULT CDNFGameCaptureDlg::OnAliasManualSyncResult(WPARAM wParam,
         m_pWebDlg->SendStateToWeb(CString(CA2W(clearMsg.dump().c_str(), CP_UTF8)));
     }
     BroadcastStateToWeb();
-    // After a successful admin publish, refresh the local mirror baseline from cloud so cloudIds stay aligned.
+    // After a successful admin publish, refresh the local mirror baseline strictly from cloud so cloudIds & deletions stay 100% aligned.
     if (!result->pull && success && result->useServerAuthV2 && m_cloudLibraryAdmin) {
-        StartManualAliasDbSync(true);
+        StartManualAliasDbSync(true, {}, 0, 0, {}, true);
     }
     if (!result->pull && success && result->useServerAuthV2 && (m_cloudLibraryAdmin || m_cloudLibrarySubmitReview)) {
         FetchMyLibrarySubmissions();
@@ -21203,8 +21296,11 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
                 if (m_pWebDlg) DnfSendWebToast(m_pWebDlg, L"alias_sync_result", result);
             }
             else {
-                AppLog(L"☁️ [共享库] 正在从云端公共库同步游戏ID数据...", RGB(80, 220, 180));
-                StartManualAliasDbSync(true);
+                const bool strictMirror = j.contains("strict") && j["strict"].is_boolean() && j["strict"].get<bool>();
+                AppLog(strictMirror
+                    ? L"☁️ [共享库] 正在以云端公共库完全覆盖对齐本机数据..."
+                    : L"☁️ [共享库] 正在从云端公共库同步游戏ID数据...", RGB(80, 220, 180));
+                StartManualAliasDbSync(true, {}, 0, 0, {}, strictMirror);
             }
         }
         else if (action == "cmd_push_alias_db" && m_playerLibraryStore) {
@@ -21872,6 +21968,7 @@ json CDNFGameCaptureDlg::DnfBuildSharedWebStateJson()
         expStr = L"未激活";
     }
     data["authText"] = std::string(CW2A(expStr, CP_UTF8));
+    data["authKey"] = std::string(CW2A(DnfGetCachedLocalLicenseKey(), CP_UTF8));
     data["outputDir"] = std::string(CW2A(m_outputDir, CP_UTF8));
 
     data["players"] = std::move(matchSnapshot["players"]);

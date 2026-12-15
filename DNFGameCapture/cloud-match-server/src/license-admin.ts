@@ -4,8 +4,10 @@ import { z } from 'zod';
 import { generateLicenseKey, isNativeLicenseKey, normalizeLicenseKey } from './auth.js';
 import { deviceIdSchema } from './schemas.js';
 import { LicenseVaultError } from './license-vault.js';
-import { createLicense, disableLicense, extendLicense, generateLicenseBatch, licenseAudit,
-  LicenseError, LICENSE_PRESETS, listLicenseDevices, listLicenses, MAX_LICENSE_BATCH, rebindLicense, recoverLicenseKey, revealLicense, setLicenseLibraryPermission, setLicensePlayerNamePolicy } from './license-store.js';
+import { assignLicensesToGroup, createLicense, disableLicense, extendLicense, generateLicenseBatch, licenseAudit,
+  LicenseError, LICENSE_PRESETS, listLicenseDevices, listLicenses, MAX_LICENSE_BATCH, rebindLicense, recoverLicenseKey,
+  renameLicenseGroup, revealLicense, setGroupLibraryPermission, setLicenseLibraryPermission, setLicensePlayerNamePolicy,
+  splitLicenseFromGroup } from './license-store.js';
 
 const requestId = z.string().min(8).max(80).regex(/^[A-Za-z0-9_-]+$/);
 const revision = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -42,6 +44,36 @@ export function createLicenseAdminApi(db: Database.Database, now: () => number) 
       const created = createLicense(db, { key: value, label: body.label, expiresAt, nowSec: tick });
       response.status(201).json({ ok: true, id: created.id, key: value, label: body.label, expiresAt });
     }
+  });
+  router.post('/groups/assign', (request, response) => {
+    const body = parse(z.object({
+      licenseIds: z.array(z.number().int().positive()).min(1).max(200),
+      groupId: z.string().trim().min(1).max(80),
+      groupName: z.string().trim().min(1).max(64),
+      syncMode: z.enum(['none', 'review', 'direct']).optional(),
+    }).strict(), request.body);
+    const syncPermission = body.syncMode !== undefined
+      ? { libraryAdmin: body.syncMode === 'direct', librarySubmitReview: body.syncMode === 'review' }
+      : null;
+    response.json({ ok: true, ...assignLicensesToGroup(db, body.licenseIds, body.groupId, body.groupName, syncPermission, now()) });
+  });
+  router.post('/groups/rename', (request, response) => {
+    const body = parse(z.object({
+      groupId: z.string().trim().min(1).max(80),
+      licenseIds: z.array(z.number().int().positive()).max(200).default([]),
+      groupName: z.string().trim().min(1).max(64),
+    }).strict(), request.body);
+    response.json({ ok: true, ...renameLicenseGroup(db, body.groupId, body.licenseIds, body.groupName, now()) });
+  });
+  router.post('/groups/permission', (request, response) => {
+    const body = parse(z.object({
+      licenseIds: z.array(z.number().int().positive()).min(1).max(200),
+      mode: z.enum(['none', 'review', 'direct']),
+    }).strict(), request.body);
+    response.json({ ok: true, ...setGroupLibraryPermission(db, body.licenseIds, body.mode === 'direct', body.mode === 'review', now()) });
+  });
+  router.post('/:id/group/split', (request, response) => {
+    response.json({ ok: true, ...splitLicenseFromGroup(db, idOf(request.params.id), now()) });
   });
   router.post('/:id/reveal', (request, response) => {
     response.json({ ok: true, key: revealLicense(db, idOf(request.params.id)) });

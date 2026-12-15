@@ -2383,12 +2383,25 @@ html[data-theme="black-gold"] .cloud-room-status {
     width: 320px; text-align: center; color: white;
 }
 .modal-msg { margin-bottom: 20px; font-size: 16px; font-weight: bold; line-height: 1.5; }
-.modal-input {
-    width: 85%; padding: 8px; margin-bottom: 20px; border-radius: 6px;
-    border: 1px solid #555; background: rgba(0,0,0,0.5); color: white;
-    font-size: 16px; outline: none; text-align: center;
+.modal-input-wrap {
+    width: 90%; margin: 0 auto 20px; display: flex; align-items: center; gap: 8px;
 }
+.modal-input {
+    width: 100%; flex: 1; min-width: 0; padding: 8px 10px; margin-bottom: 0; border-radius: 6px;
+    border: 1px solid #555; background: rgba(0,0,0,0.5); color: white;
+    font-size: 16px; outline: none; text-align: center; box-sizing: border-box;
+}
+.modal-input::-ms-reveal,
+.modal-input::-ms-clear { display: none; }
 .modal-input:focus { border-color: #00e5ff; }
+.modal-input-toggle {
+    flex: 0 0 auto; height: 38px; padding: 0 12px; border-radius: 6px;
+    border: 1px solid #555; background: rgba(255,255,255,0.08); color: #fff;
+    font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+}
+.modal-input-toggle:hover { border-color: #00e5ff; color: #00e5ff; }
+.secret-prompt-modal .modal-box { width: 390px; }
+.secret-prompt-modal .modal-input { font-size: 14px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.4px; }
 .modal-btns { display: flex; justify-content: space-around; gap: 15px; }
 .modal-btn { padding: 8px 25px; border-radius: 6px; border: none; cursor: pointer; font-weight: bold; font-size: 14px; color: white; }
 .btn-cancel { background: #4a4a60; }
@@ -6580,6 +6593,16 @@ html[data-theme] .modal-overlay { background: var(--rd-scrim) !important; }
 html[data-theme] .modal-box { border: 1px solid var(--rd-line) !important; box-shadow: var(--rd-dialog-shadow) !important; color: var(--rd-text) !important; }
 html[data-theme] .modal-input { border: 1px solid var(--rd-line) !important; background: var(--rd-dialog-item) !important; color: var(--rd-text) !important; }
 html[data-theme] .modal-input:focus { border-color: var(--rd-accent) !important; }
+html[data-theme] .modal-input-toggle {
+    border: 1px solid var(--rd-line-strong) !important;
+    border-radius: var(--rd-radius-sm) !important;
+    background: var(--rd-dialog-item) !important;
+    color: var(--rd-text) !important;
+}
+html[data-theme] .modal-input-toggle:hover {
+    border-color: var(--rd-accent) !important;
+    color: var(--rd-accent) !important;
+}
 html[data-theme] .modal-btn { color: var(--rd-text) !important; }
 html[data-theme] .btn-cancel { background: var(--rd-dialog-item) !important; }
 html[data-theme] .btn-confirm { background: var(--rd-accent) !important; color: var(--rd-accent-text) !important; }

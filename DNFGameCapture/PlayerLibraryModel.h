@@ -53,6 +53,7 @@ struct Snapshot {
     // with exact displayed-list counts even when suggestion enumeration is capped.
     nlohmann::json identityState = nlohmann::json::object();
     nlohmann::json v2Entities = nlohmann::json::array();
+    std::map<std::string, std::uint64_t> remoteRevisions;
     std::string legacyPayload;
     std::string appendPayload;
     const PlayerEntity* FindName(const std::wstring& name) const;

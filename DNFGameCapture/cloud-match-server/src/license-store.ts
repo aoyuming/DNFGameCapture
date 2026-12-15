@@ -32,6 +32,8 @@ export interface ManagedLicense extends LicenseRecord {
   activationMode: 'fixed' | 'first_use'; durationSeconds: number | null; activatedAt: number | null; hasKey: boolean;
   libraryAdmin: boolean;
   librarySubmitReview: boolean;
+  broadcasterGroupId: string | null;
+  broadcasterGroupName: string | null;
 }
 type StoredLicenseRow = Omit<ManagedLicense, 'hasKey' | 'libraryAdmin' | 'librarySubmitReview'> & {
   keyCiphertext: string | null;
@@ -42,6 +44,7 @@ type StoredLicense = Omit<ManagedLicense, 'hasKey'> & { keyCiphertext: string | 
 const columns = `id,key_hash AS keyHash,label,expires_at AS expiresAt,disabled_at AS disabledAt,
   bound_device_id AS boundDeviceId,created_at AS createdAt,updated_at AS updatedAt,revision,
   player_name_policy AS playerNamePolicy,library_admin AS libraryAdmin,library_submit_review AS librarySubmitReview,
+  broadcaster_group_id AS broadcasterGroupId,broadcaster_group_name AS broadcasterGroupName,
   activation_mode AS activationMode,duration_seconds AS durationSeconds,activated_at AS activatedAt,key_ciphertext AS keyCiphertext`;
 function hydrateLicense(row: StoredLicenseRow): StoredLicense {
   return { ...row, libraryAdmin: row.libraryAdmin === 1, librarySubmitReview: row.librarySubmitReview === 1 };
@@ -253,6 +256,130 @@ export function setLicenseLibraryAdmin(
   now: number,
 ) {
   return setLicenseLibraryPermission(db, id, enabled, false, revision, requestId, now);
+}
+
+export function assignLicensesToGroup(
+  db: Database.Database,
+  licenseIds: number[],
+  groupId: string,
+  groupName: string,
+  syncPermission: { libraryAdmin: boolean; librarySubmitReview: boolean } | null,
+  now: number,
+) {
+  const uniqueIds = [...new Set(licenseIds.filter(id => Number.isSafeInteger(id) && id > 0))];
+  if (!uniqueIds.length) throw new LicenseError(400, 'invalid_request');
+  const cleanGroupId = groupId.trim().slice(0, 80);
+  const cleanGroupName = groupName.trim().slice(0, 64);
+  if (!cleanGroupId || !cleanGroupName) throw new LicenseError(400, 'invalid_request');
+
+  return db.transaction(() => {
+    const updated: ReturnType<typeof getManagedLicense>[] = [];
+    const modeOf = (admin: boolean, review: boolean) => admin ? '管理员直写(免审核)' : review ? '允许推送(需审核)' : '仅同步(禁止推送)';
+    for (const id of uniqueIds) {
+      const row = storedLicense(db, id);
+      if (syncPermission) {
+        const nextAdmin = syncPermission.libraryAdmin;
+        const nextReview = nextAdmin ? false : syncPermission.librarySubmitReview;
+        db.prepare(`UPDATE licenses
+          SET broadcaster_group_id=?, broadcaster_group_name=?, library_admin=?, library_submit_review=?, updated_at=?, revision=revision+1
+          WHERE id=?`).run(cleanGroupId, cleanGroupName, nextAdmin ? 1 : 0, nextReview ? 1 : 0, now, id);
+        audit(db, id, 'broadcaster_group', now, {
+          groupId: cleanGroupId,
+          groupName: cleanGroupName,
+          beforePermission: modeOf(row.libraryAdmin, row.librarySubmitReview),
+          afterPermission: modeOf(nextAdmin, nextReview),
+        });
+      } else {
+        db.prepare(`UPDATE licenses
+          SET broadcaster_group_id=?, broadcaster_group_name=?, updated_at=?, revision=revision+1
+          WHERE id=?`).run(cleanGroupId, cleanGroupName, now, id);
+        audit(db, id, 'broadcaster_group', now, {
+          beforeGroup: row.broadcasterGroupName ?? row.broadcasterGroupId ?? null,
+          afterGroup: cleanGroupName,
+          groupId: cleanGroupId,
+        });
+      }
+      updated.push(getManagedLicense(db, id));
+    }
+    // Keep group name aligned for any existing members of the same groupId.
+    db.prepare('UPDATE licenses SET broadcaster_group_name=?, updated_at=? WHERE broadcaster_group_id=?')
+      .run(cleanGroupName, now, cleanGroupId);
+    return { groupId: cleanGroupId, groupName: cleanGroupName, licenses: updated };
+  }).immediate();
+}
+
+export function renameLicenseGroup(
+  db: Database.Database,
+  groupId: string,
+  licenseIds: number[],
+  groupName: string,
+  now: number,
+) {
+  const cleanGroupId = groupId.trim().slice(0, 80);
+  const cleanGroupName = groupName.trim().slice(0, 64);
+  if (!cleanGroupId || !cleanGroupName) throw new LicenseError(400, 'invalid_request');
+  const uniqueIds = [...new Set(licenseIds.filter(id => Number.isSafeInteger(id) && id > 0))];
+  return db.transaction(() => {
+    const existingRows = db.prepare('SELECT id FROM licenses WHERE broadcaster_group_id=?').all(cleanGroupId) as Array<{ id: number }>;
+    const allIds = [...new Set([...uniqueIds, ...existingRows.map(r => r.id)])];
+    if (!allIds.length) throw new LicenseError(404, 'license_not_found');
+    for (const id of allIds) {
+      const row = storedLicense(db, id);
+      db.prepare('UPDATE licenses SET broadcaster_group_id=?, broadcaster_group_name=?, updated_at=?, revision=revision+1 WHERE id=?')
+        .run(cleanGroupId, cleanGroupName, now, id);
+      audit(db, id, 'broadcaster_group', now, {
+        before: row.broadcasterGroupName ?? null,
+        after: cleanGroupName,
+        groupId: cleanGroupId,
+      });
+    }
+    return { groupId: cleanGroupId, groupName: cleanGroupName, count: allIds.length };
+  }).immediate();
+}
+
+export function splitLicenseFromGroup(db: Database.Database, id: number, now: number) {
+  return db.transaction(() => {
+    const row = storedLicense(db, id);
+    const soloGroupId = `solo-${id}`;
+    db.prepare('UPDATE licenses SET broadcaster_group_id=?, broadcaster_group_name=NULL, updated_at=?, revision=revision+1 WHERE id=?')
+      .run(soloGroupId, now, id);
+    audit(db, id, 'broadcaster_group', now, {
+      action: 'split',
+      beforeGroup: row.broadcasterGroupName ?? row.broadcasterGroupId ?? null,
+      afterGroup: soloGroupId,
+    });
+    return { license: getManagedLicense(db, id) };
+  }).immediate();
+}
+
+export function setGroupLibraryPermission(
+  db: Database.Database,
+  licenseIds: number[],
+  libraryAdmin: boolean,
+  librarySubmitReview: boolean,
+  now: number,
+) {
+  const uniqueIds = [...new Set(licenseIds.filter(id => Number.isSafeInteger(id) && id > 0))];
+  if (!uniqueIds.length) throw new LicenseError(400, 'invalid_request');
+  const nextAdmin = libraryAdmin;
+  const nextReview = nextAdmin ? false : librarySubmitReview;
+  const modeOf = (admin: boolean, review: boolean) => admin ? '管理员直写(免审核)' : review ? '允许推送(需审核)' : '仅同步(禁止推送)';
+  return db.transaction(() => {
+    const updated: ReturnType<typeof getManagedLicense>[] = [];
+    for (const id of uniqueIds) {
+      const row = storedLicense(db, id);
+      if (row.libraryAdmin !== nextAdmin || row.librarySubmitReview !== nextReview) {
+        db.prepare('UPDATE licenses SET library_admin=?, library_submit_review=?, updated_at=?, revision=revision+1 WHERE id=?')
+          .run(nextAdmin ? 1 : 0, nextReview ? 1 : 0, now, id);
+        audit(db, id, 'library_admin', now, {
+          before: modeOf(row.libraryAdmin, row.librarySubmitReview),
+          after: modeOf(nextAdmin, nextReview),
+        });
+      }
+      updated.push(getManagedLicense(db, id));
+    }
+    return { licenses: updated };
+  }).immediate();
 }
 
 function hasEquivalentLegacyLicense(db: Database.Database, key: string): boolean {

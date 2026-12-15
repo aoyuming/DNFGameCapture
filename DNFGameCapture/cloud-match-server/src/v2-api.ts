@@ -58,6 +58,7 @@ const deleteRequestInputSchema = z.object({
 const playerLibraryPayloadSchema = z.object({
   entities: z.array(playerEntityInputSchema).max(10_000),
   deleteRequests: z.array(deleteRequestInputSchema).max(200).optional(),
+  baseRevision: revisionSchema.optional(),
 }).strict();
 const activateSchema = z.object({
   key: z.string().min(1).max(256),
@@ -408,7 +409,7 @@ function handleError(
     return;
   }
   if (error instanceof LibraryAdminError) {
-    response.status(error.status).json({ ok: false, code: error.code, conflicts: error.conflicts });
+    response.status(error.status).json({ ok: false, code: error.code, conflicts: error.conflicts, ...(error.extra ?? {}) });
     return;
   }
   if (error instanceof V2RequestError || error instanceof LicenseError) {
@@ -477,7 +478,8 @@ export function createV2Api(options: V2ApiOptions): Router {
         deletedAdditions,
         libraryAdmin: session.license.libraryAdmin === true,
         librarySubmitReview: session.license.librarySubmitReview === true,
-        authoritativeCloud: !session.license.libraryAdmin && !session.license.librarySubmitReview,
+        authoritativeCloud: true,
+        strictCloudMirror: false,
         aliasAppendSupported: true,
       };
       if (jsonByteLength(payload) > MAX_LIBRARY_BYTES) throw new V2RequestError(413, 'library_too_large');
@@ -516,7 +518,9 @@ export function createV2Api(options: V2ApiOptions): Router {
         options.db,
         parsed.data.entities,
         options.now(),
-        `client_admin:${session.deviceId}`,
+        `client_admin:${session.deviceId}:lic#${session.license.id}`,
+        session.deviceId,
+        parsed.data.baseRevision,
       );
       response.json({ ok: true, ...result });
     } catch (error) {

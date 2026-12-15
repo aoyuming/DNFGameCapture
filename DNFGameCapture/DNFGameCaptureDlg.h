@@ -293,7 +293,8 @@ protected:
     void SendCloudProgress(const CString& task, const CString& phase,
         int progress, const CString& message, bool indeterminate = false);
     void StartManualAliasDbSync(bool pull, const std::string& aliasDbPayload = {},
-        int mainCount = 0, int pairCount = 0, const std::string& deleteRequestsJson = {});
+        int mainCount = 0, int pairCount = 0, const std::string& deleteRequestsJson = {},
+        bool strictMirror = false);
     void FetchMyLibrarySubmissions();
 
     std::vector<CString> m_autoExpandedNodes; // 【新增】：记忆刚才修改过，需要临时展开3秒的选手

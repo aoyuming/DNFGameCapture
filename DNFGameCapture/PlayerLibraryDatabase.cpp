@@ -605,6 +605,15 @@ DELETE FROM library_meta WHERE lower(key) LIKE '%adventure%';
         auto s = std::make_shared<Snapshot>(); s->persisted = true; s->revision = std::stoull(Meta("revision"));
         s->identityMetadata = json::parse(Meta("identity_metadata"));
         PurgeRetiredIdentityFields(s->identityMetadata);
+        const auto storedRemotes = Meta("remote_revisions");
+        if (!storedRemotes.empty()) {
+            const auto parsedRemotes = json::parse(storedRemotes, nullptr, false);
+            if (parsedRemotes.is_object()) {
+                for (auto it = parsedRemotes.begin(); it != parsedRemotes.end(); ++it) {
+                    if (it.value().is_number_unsigned()) s->remoteRevisions[it.key()] = it.value().get<std::uint64_t>();
+                }
+            }
+        }
         Statement entities(db, "SELECT entity_id,cloud_id FROM player_entities WHERE deleted=0 ORDER BY entity_id");
         while (entities.Step()) { PlayerEntity e; e.entityId = entities.Int(0); if (!entities.Text(1).empty()) e.cloudId = entities.Text(1); s->entityIndex[e.entityId] = s->entities.size(); s->entities.push_back(std::move(e)); }
         Statement names(db, "SELECT name,entity_id FROM player_names ORDER BY name COLLATE BINARY");
@@ -651,6 +660,16 @@ DELETE FROM library_meta WHERE lower(key) LIKE '%adventure%';
         Statement link(db, "INSERT INTO entity_identifiers(entity_id,identifier_id,position) VALUES(?,?,?)");
         for (const auto& e : s.entities) { std::int64_t pos = 0; for (auto value : e.gameIds) { link.Bind(1, e.entityId); link.Bind(2, value); link.Bind(3, pos++); link.Run(); } }
         SetMeta("revision", std::to_string(s.revision)); SetMeta("identity_metadata", encoded.dump());
+        s.remoteRevisions.clear();
+        const auto storedRemotes = Meta("remote_revisions");
+        if (!storedRemotes.empty()) {
+            const auto parsedRemotes = json::parse(storedRemotes, nullptr, false);
+            if (parsedRemotes.is_object()) {
+                for (auto it = parsedRemotes.begin(); it != parsedRemotes.end(); ++it) {
+                    if (it.value().is_number_unsigned()) s.remoteRevisions[it.key()] = it.value().get<std::uint64_t>();
+                }
+            }
+        }
         auto result = std::make_shared<const Snapshot>(std::move(s)); tx.Commit(); return result;
     }
     SnapshotPtr UpgradeOpenDatabase() {
@@ -962,6 +981,7 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
     }
     const auto canonicalCloud = [&](const std::string& id) { const auto it = redirects.find(id); return it == redirects.end() ? id : it->second; };
     const bool authoritativeCloud = !legacy && body->is_object() && body->value("authoritativeCloud", false);
+    const bool strictCloudMirror = authoritativeCloud && body->value("strictCloudMirror", false);
     struct CloudDeletedAddition {
         std::string kind;
         std::optional<std::string> cloudId;
@@ -1051,14 +1071,25 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
         std::unordered_map<IdentifierId, std::wstring> oldIdToFoldKey;
         for (const auto& ident : s.identifiers) oldIdToFoldKey.emplace(ident.identifierId, FoldCaseKey(ident.displayText));
 
-        // Collect genuine local-only additions per live cloud entity before replacing cloud state.
+        // Collect genuine local-only additions and post-sync local deletions per live cloud entity (3-way merge).
         std::map<std::string, std::vector<IdentifierId>> extraGamesByCloud;
         std::map<std::string, std::vector<std::wstring>> extraNamesByCloud;
+        std::map<std::string, std::set<std::wstring>> localGamesByCloud;
+        std::map<std::string, std::set<std::wstring>> localNamesByCloud;
+        std::map<std::string, std::set<std::wstring>> localDeletedGamesByCloud;
+        std::map<std::string, std::set<std::wstring>> localDeletedNamesByCloud;
+        std::set<std::string> matchedLocalClouds;
         std::vector<PlayerEntity> preservedLocalOnly;
         std::set<std::wstring> removedNames;
 
         for (auto& e : s.entities) {
             if (e.names.empty()) continue;
+            if (strictCloudMirror) {
+                for (const auto& n : e.names) {
+                    if (!incomingAllNameKeys.count(FoldCaseKey(n))) removedNames.insert(n);
+                }
+                continue;
+            }
             std::optional<std::string> targetCloud;
             if (e.cloudId) {
                 const auto canon = canonicalCloud(*e.cloudId);
@@ -1074,7 +1105,8 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
             }
 
             if (targetCloud) {
-                // Matched to a live cloud entity: preserve only post-sync local additions (when hasPrevMirror).
+                matchedLocalClouds.insert(*targetCloud);
+                // Matched to a live cloud entity: 3-way merge using prevMirror (Base) vs local (e) vs cloud (incoming).
                 // On first authoritative sync (!hasPrevMirror), self-heal dirty cloud entities cleanly to cloud state.
                 if (hasPrevMirror) {
                     const auto prevIt = prevMirror.find(*targetCloud);
@@ -1082,12 +1114,14 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
                     for (auto gid : e.gameIds) {
                         const auto kit = oldIdToFoldKey.find(gid);
                         if (kit == oldIdToFoldKey.end()) continue;
+                        localGamesByCloud[*targetCloud].insert(kit->second);
                         if (incomingAllGameKeys.count(kit->second)) continue;
                         if (prevEntry && prevEntry->gameKeys.count(kit->second)) continue;
                         AddUnique(extraGamesByCloud[*targetCloud], gid);
                     }
                     for (const auto& n : e.names) {
                         const auto nk = FoldCaseKey(n);
+                        localNamesByCloud[*targetCloud].insert(nk);
                         if (incomingAllNameKeys.count(nk)) continue;
                         if (prevEntry && prevEntry->nameKeys.count(nk)) {
                             removedNames.insert(n);
@@ -1157,6 +1191,23 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
             }
         }
 
+        // Compute post-sync local deletions across the union of all local entities mapped to each cloud entity.
+        if (!strictCloudMirror && hasPrevMirror) {
+            for (const auto& cid : matchedLocalClouds) {
+                const auto prevIt = prevMirror.find(cid);
+                if (prevIt == prevMirror.end()) continue;
+                const auto& prevEntry = prevIt->second;
+                const auto& localGames = localGamesByCloud[cid];
+                const auto& localNames = localNamesByCloud[cid];
+                for (const auto& prevGidKey : prevEntry.gameKeys) {
+                    if (!localGames.count(prevGidKey)) localDeletedGamesByCloud[cid].insert(prevGidKey);
+                }
+                for (const auto& prevNameKey : prevEntry.nameKeys) {
+                    if (!localNames.count(prevNameKey)) localDeletedNamesByCloud[cid].insert(prevNameKey);
+                }
+            }
+        }
+
         // Preserve stable local entityIds where possible for existing cloud entities.
         std::map<std::string, EntityId> existingLocalIdByCloud;
         std::set<EntityId> usedLocalIds;
@@ -1172,6 +1223,12 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
         std::set<std::wstring> usedNameKeys;
         for (const auto& item : incoming) {
             if (!item.cloud) continue;
+            // 3-way merge: if this cloud entity existed in prevMirror (Base) and user deleted it locally,
+            // keep it deleted on normal sync (strictCloudMirror still restores it).
+            if (!strictCloudMirror && hasPrevMirror && prevMirror.count(*item.cloud) && !matchedLocalClouds.count(*item.cloud)) {
+                for (const auto& n : item.names) removedNames.insert(n);
+                continue;
+            }
             PlayerEntity e;
             const auto idIt = existingLocalIdByCloud.find(*item.cloud);
             if (idIt != existingLocalIdByCloud.end() && usedLocalIds.insert(idIt->second).second) {
@@ -1182,12 +1239,35 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
                 usedLocalIds.insert(e.entityId);
             }
             e.cloudId = item.cloud;
-            e.names = item.names;
+            const auto delNameIt = localDeletedNamesByCloud.find(*item.cloud);
+            const auto* delNames = (!strictCloudMirror && delNameIt != localDeletedNamesByCloud.end()) ? &delNameIt->second : nullptr;
+            for (const auto& n : item.names) {
+                if (delNames && delNames->count(FoldCaseKey(n))) {
+                    removedNames.insert(n);
+                    continue;
+                }
+                e.names.push_back(n);
+            }
+            // Guarantee entity keeps at least one name if all cloud names were locally deleted while local extras exist or not.
+            if (e.names.empty()) {
+                for (const auto& extraName : extraNamesByCloud[*item.cloud]) {
+                    if (usedNameKeys.insert(FoldCaseKey(extraName)).second) e.names.push_back(extraName);
+                }
+                if (e.names.empty()) e.names = item.names;
+            }
             for (const auto& n : e.names) usedNameKeys.insert(FoldCaseKey(n));
             for (const auto& extraName : extraNamesByCloud[*item.cloud]) {
                 if (usedNameKeys.insert(FoldCaseKey(extraName)).second) e.names.push_back(extraName);
             }
-            e.gameIds = p.InternIds(s, item.game, IdentifierKind::Game);
+            const auto delGameIt = localDeletedGamesByCloud.find(*item.cloud);
+            const auto* delGames = (!strictCloudMirror && delGameIt != localDeletedGamesByCloud.end()) ? &delGameIt->second : nullptr;
+            std::vector<std::wstring> mergedCloudGames;
+            mergedCloudGames.reserve(item.game.size());
+            for (const auto& g : item.game) {
+                if (delGames && delGames->count(FoldCaseKey(g))) continue;
+                mergedCloudGames.push_back(g);
+            }
+            e.gameIds = p.InternIds(s, mergedCloudGames, IdentifierKind::Game);
             for (auto extraGid : extraGamesByCloud[*item.cloud]) AddUnique(e.gameIds, extraGid);
             rebuilt.push_back(std::move(e));
         }
@@ -1220,17 +1300,36 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
         }
         p.SetMeta("cloud_mirror_state", json({{"entities", std::move(nextMirrorEntities)}}).dump());
 
-        if (!removedNames.empty()) {
+        // Clean up group metadata across ALL authoritativeCloud syncs (both normal 3-way merge and strict mirror):
+        // drop deleted names and dissolve groups whose members were split into different entities on cloud.
+        {
+            std::unordered_map<std::wstring, EntityId> liveOwnerByName;
+            for (const auto& e : s.entities) {
+                for (const auto& n : e.names) liveOwnerByName[n] = e.entityId;
+            }
             if (s.identityMetadata.contains("groups")) {
                 auto groups = json::array();
                 for (auto group : s.identityMetadata["groups"]) {
                     auto names = ReadStrings(group["names"], true);
-                    names.erase(std::remove_if(names.begin(), names.end(), [&](const auto& name) {
-                        return removedNames.count(name) != 0;
-                    }), names.end());
-                    for (const auto* field : {"beforeMerge", "beforeEntities"}) if (group.contains(field))
-                        for (const auto& name : removedNames) group[field].erase(ToUtf8(name));
-                    if (names.size() >= 2) { group["names"] = Strings(names); groups.push_back(std::move(group)); }
+                    std::vector<std::wstring> kept;
+                    std::optional<EntityId> commonOwner;
+                    bool sameOwner = true;
+                    for (const auto& name : names) {
+                        if (removedNames.count(name)) continue;
+                        const auto it = liveOwnerByName.find(name);
+                        if (it == liveOwnerByName.end()) continue;
+                        if (!commonOwner) commonOwner = it->second;
+                        else if (*commonOwner != it->second) sameOwner = false;
+                        kept.push_back(name);
+                    }
+                    if (!removedNames.empty()) {
+                        for (const auto* field : {"beforeMerge", "beforeEntities"}) if (group.contains(field))
+                            for (const auto& name : removedNames) group[field].erase(ToUtf8(name));
+                    }
+                    if (sameOwner && kept.size() >= 2) {
+                        group["names"] = Strings(kept);
+                        groups.push_back(std::move(group));
+                    }
                 }
                 s.identityMetadata["groups"] = std::move(groups);
             }
@@ -1239,7 +1338,7 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
                 for (auto names : s.identityMetadata["autoSplitNameSets"]) {
                     auto values = ReadStrings(names, true);
                     values.erase(std::remove_if(values.begin(), values.end(), [&](const auto& name) {
-                        return removedNames.count(name) != 0;
+                        return removedNames.count(name) != 0 || liveOwnerByName.find(name) == liveOwnerByName.end();
                     }), values.end());
                     if (values.size() >= 2) sets.push_back(Strings(values));
                 }
@@ -1396,17 +1495,36 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
         s.entities.erase(std::remove_if(s.entities.begin(), s.entities.end(), [](const auto& e) {
             return e.names.empty();
         }), s.entities.end());
-        if (!removedNames.empty()) {
+        // Clean up group metadata across ALL authoritativeCloud syncs (both normal 3-way merge and strict mirror):
+        // drop deleted names and dissolve groups whose members were split into different entities on cloud.
+        {
+            std::unordered_map<std::wstring, EntityId> liveOwnerByName;
+            for (const auto& e : s.entities) {
+                for (const auto& n : e.names) liveOwnerByName[n] = e.entityId;
+            }
             if (s.identityMetadata.contains("groups")) {
                 auto groups = json::array();
                 for (auto group : s.identityMetadata["groups"]) {
                     auto names = ReadStrings(group["names"], true);
-                    names.erase(std::remove_if(names.begin(), names.end(), [&](const auto& name) {
-                        return removedNames.count(name) != 0;
-                    }), names.end());
-                    for (const auto* field : {"beforeMerge", "beforeEntities"}) if (group.contains(field))
-                        for (const auto& name : removedNames) group[field].erase(ToUtf8(name));
-                    if (names.size() >= 2) { group["names"] = Strings(names); groups.push_back(std::move(group)); }
+                    std::vector<std::wstring> kept;
+                    std::optional<EntityId> commonOwner;
+                    bool sameOwner = true;
+                    for (const auto& name : names) {
+                        if (removedNames.count(name)) continue;
+                        const auto it = liveOwnerByName.find(name);
+                        if (it == liveOwnerByName.end()) continue;
+                        if (!commonOwner) commonOwner = it->second;
+                        else if (*commonOwner != it->second) sameOwner = false;
+                        kept.push_back(name);
+                    }
+                    if (!removedNames.empty()) {
+                        for (const auto* field : {"beforeMerge", "beforeEntities"}) if (group.contains(field))
+                            for (const auto& name : removedNames) group[field].erase(ToUtf8(name));
+                    }
+                    if (sameOwner && kept.size() >= 2) {
+                        group["names"] = Strings(kept);
+                        groups.push_back(std::move(group));
+                    }
                 }
                 s.identityMetadata["groups"] = std::move(groups);
             }
@@ -1415,7 +1533,7 @@ SnapshotPtr PlayerLibraryDatabase::ImportV2(const json& payload, ImportReport* r
                 for (auto names : s.identityMetadata["autoSplitNameSets"]) {
                     auto values = ReadStrings(names, true);
                     values.erase(std::remove_if(values.begin(), values.end(), [&](const auto& name) {
-                        return removedNames.count(name) != 0;
+                        return removedNames.count(name) != 0 || liveOwnerByName.find(name) == liveOwnerByName.end();
                     }), values.end());
                     if (values.size() >= 2) sets.push_back(Strings(values));
                 }
@@ -1884,34 +2002,11 @@ SnapshotPtr PlayerLibraryDatabase::ExecuteIdentity(const json& command) {
         addSplitException(names);
     };
 
-    const auto checkDuplicateGameIds = [&](EntityId targetEntityId,
-        const std::vector<std::wstring>& candidateValues,
-        const std::set<std::wstring>& alreadyOwnedKeys) {
-        std::unordered_map<IdentifierId, std::wstring> idCanon;
-        for (const auto& ident : s.identifiers) idCanon.emplace(ident.identifierId, FoldCaseKey(ident.displayText));
-        for (const auto& rawVal : candidateValues) {
-            const auto normKey = FoldCaseKey(rawVal);
-            if (alreadyOwnedKeys.count(normKey)) continue;
-            for (const auto& other : s.entities) {
-                if (other.entityId == targetEntityId || other.names.empty()) continue;
-                for (const auto otherId : other.gameIds) {
-                    const auto it = idCanon.find(otherId);
-                    if (it != idCanon.end() && it->second == normKey) {
-                        throw std::runtime_error(
-                            "游戏ID「" + ToUtf8(rawVal) + "」已属于选手「" +
-                            ToUtf8(other.names.front()) + "」，不同选手不能拥有相同的游戏ID");
-                    }
-                }
-            }
-        }
-    };
-
     if (action == "create_player") {
         const auto name = field("name"); ValidateText(name, true);
         Require(!old->FindName(name), "Player name already exists");
         Require(command.contains("ids") && command["ids"].is_array(), "Player creation requires ids array");
         const auto game = ReadStrings(command["ids"]);
-        checkDuplicateGameIds(-1, game, {});
         PlayerEntity created; created.entityId = next++; created.names = {name};
         created.gameIds = p.InternIds(s, game, IdentifierKind::Game);
         s.entities.push_back(std::move(created));
@@ -1964,10 +2059,6 @@ SnapshotPtr PlayerLibraryDatabase::ExecuteIdentity(const json& command) {
             if (value && value->canonicalKey == key) { oldId = id; break; }
         }
         Require(oldId != 0, "Game ID no longer exists in the target identity");
-        const auto newKey = CanonicalKey(replacement, IdentifierKind::Game);
-        if (newKey != key) {
-            checkDuplicateGameIds(target, {replacement}, {});
-        }
         const auto newId = p.Intern(s, replacement, IdentifierKind::Game);
         std::vector<IdentifierId> renamed;
         for (auto id : entity(target).gameIds) AddUnique(renamed, id == oldId ? newId : id);
@@ -2000,11 +2091,6 @@ SnapshotPtr PlayerLibraryDatabase::ExecuteIdentity(const json& command) {
         EntityId target;
         if (!groupId.empty()) { auto names = groupNames(); target = merge(names); }
         else target = nameEntity(field("name"));
-        std::set<std::wstring> ownedKeys;
-        for (const auto existingId : entity(target).gameIds) {
-            if (const auto* ident = old->FindIdentifier(existingId)) ownedKeys.insert(FoldCaseKey(ident->displayText));
-        }
-        checkDuplicateGameIds(target, values, ownedKeys);
         auto refs = p.InternIds(s, values, kind);
         entity(target).gameIds = std::move(refs);
     } else if (action == "unmerge") {

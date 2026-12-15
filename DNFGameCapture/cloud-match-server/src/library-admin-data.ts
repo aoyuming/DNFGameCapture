@@ -14,6 +14,7 @@ import {
   type CreateRejectionRuleInput,
   type RejectionRule,
 } from './library-rejection-rules.js';
+import { decryptLicenseKey } from './license-vault.js';
 
 export const LIBRARY_ADMIN_MAX_BYTES = 256 * 1024;
 export const revisionSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -27,11 +28,16 @@ export const adminEntitySchema = z.object({
 }).strip();
 const payloadSchema = z.object({ entities: z.array(adminEntitySchema).min(1).max(10_000) }).strict();
 const fields = ['names', 'gameIds'] as const;
-export interface OwnershipConflict { kind: typeof fields[number]; value: string; entityIds: string[] }
+export interface OwnershipConflict { kind: typeof fields[number]; value: string; entityIds: string[]; entityNames?: string[] }
 export interface GameIdDeleteRequestInput { entityId?: string; playerName: string; gameId: string }
 export interface GameIdDeleteRequest { entityId: string; playerName: string; gameId: string }
 export class LibraryAdminError extends Error {
-  constructor(public status: number, public code: string, public conflicts: OwnershipConflict[] = []) { super(code); }
+  constructor(
+    public status: number,
+    public code: string,
+    public conflicts: OwnershipConflict[] = [],
+    public extra?: Record<string, unknown>,
+  ) { super(code); }
 }
 const key = (value: string) => value.normalize('NFC').trim().toLocaleLowerCase();
 function boundedJson(text: string): unknown {
@@ -170,16 +176,138 @@ function normalizePublicEntities(previous: PlayerEntity[], incoming: PlayerEntit
   const entities = incoming.filter(entity => !targets.has(entity.entityId) || targets.get(entity.entityId) === entity.entityId)
     .map(entity => byId.get(entity.entityId)!);
   // Report original members so partial review blocks every source represented by a conflicting union.
+  // Game IDs are allowed to be shared across multiple players; only player names retain unique ownership.
   const nameConflicts = ownershipConflicts(entities);
-  const gameIdConflicts = newGameIdConflicts(previous, entities);
-  const conflicts = [...nameConflicts, ...gameIdConflicts].map(conflict => ({ ...conflict,
-    entityIds: conflict.entityIds.flatMap(id => members.get(id) ?? [id]) }));
+  const conflicts = nameConflicts.map(conflict => {
+    const resolvedIds = conflict.entityIds.flatMap(id => members.get(id) ?? [id]);
+    const entityNames = resolvedIds.map(id => {
+      const ent = byId.get(id) ?? incoming.find(item => item.entityId === id);
+      return ent?.names?.length ? ent.names.slice(0, 2).join('/') : id;
+    });
+    return { ...conflict, entityIds: resolvedIds, entityNames };
+  });
   return { entities, conflicts, groups, targets, evidence: nextEvidence };
 }
 export function projectedLibrary(existing: PlayerEntity[], incoming: PlayerEntity[], evidence: AutomaticIdentityEvidence = new Map()) {
   const { entities, conflicts, groups } = normalizePublicEntities(existing, additiveEntities(existing, incoming), evidence);
   return { entities, conflicts, automaticGroups: groups };
 }
+export interface LibraryPublishDiff {
+  addedPlayers: Array<{ playerName: string; names: string[]; gameIds: string[] }>;
+  removedPlayers: Array<{ playerName: string; names: string[]; gameIds: string[] }>;
+  updatedPlayers: Array<{
+    playerName: string;
+    addedNames: string[];
+    removedNames: string[];
+    addedGameIds: string[];
+    removedGameIds: string[];
+  }>;
+  counts: {
+    addedPlayers: number;
+    removedPlayers: number;
+    addedNames: number;
+    removedNames: number;
+    addedGameIds: number;
+    removedGameIds: number;
+  };
+  summary: string;
+}
+
+export function computeLibraryDiff(
+  previous: readonly PlayerEntity[],
+  next: readonly PlayerEntity[],
+): LibraryPublishDiff {
+  const prevById = new Map(previous.map(entity => [entity.entityId, entity]));
+  const nextById = new Map(next.map(entity => [entity.entityId, entity]));
+  const addedPlayers: LibraryPublishDiff['addedPlayers'] = [];
+  const removedPlayers: LibraryPublishDiff['removedPlayers'] = [];
+  const updatedPlayers: LibraryPublishDiff['updatedPlayers'] = [];
+  let addedNameCount = 0;
+  let removedNameCount = 0;
+  let addedGameIdCount = 0;
+  let removedGameIdCount = 0;
+
+  for (const entity of next) {
+    const old = prevById.get(entity.entityId);
+    const playerName = entity.names.join(' / ') || entity.entityId;
+    if (!old) {
+      addedGameIdCount += entity.gameIds.length;
+      if (addedPlayers.length < 40) {
+        addedPlayers.push({ playerName, names: [...entity.names], gameIds: entity.gameIds.slice(0, 30) });
+      }
+      continue;
+    }
+    const oldNameKeys = new Set(old.names.map(key));
+    const nextNameKeys = new Set(entity.names.map(key));
+    const addedNames = entity.names.filter(n => !oldNameKeys.has(key(n)));
+    const removedNames = old.names.filter(n => !nextNameKeys.has(key(n)));
+    const oldGidKeys = new Set(old.gameIds.map(key));
+    const nextGidKeys = new Set(entity.gameIds.map(key));
+    const addedGameIds = entity.gameIds.filter(g => !oldGidKeys.has(key(g)));
+    const removedGameIds = old.gameIds.filter(g => !nextGidKeys.has(key(g)));
+    addedNameCount += addedNames.length;
+    removedNameCount += removedNames.length;
+    addedGameIdCount += addedGameIds.length;
+    removedGameIdCount += removedGameIds.length;
+    if (addedNames.length || removedNames.length || addedGameIds.length || removedGameIds.length) {
+      if (updatedPlayers.length < 60) {
+        updatedPlayers.push({
+          playerName,
+          addedNames: addedNames.slice(0, 20),
+          removedNames: removedNames.slice(0, 20),
+          addedGameIds: addedGameIds.slice(0, 30),
+          removedGameIds: removedGameIds.slice(0, 30),
+        });
+      }
+    }
+  }
+
+  for (const old of previous) {
+    if (nextById.has(old.entityId)) continue;
+    removedGameIdCount += old.gameIds.length;
+    if (removedPlayers.length < 40) {
+      removedPlayers.push({
+        playerName: old.names.join(' / ') || old.entityId,
+        names: [...old.names],
+        gameIds: old.gameIds.slice(0, 30),
+      });
+    }
+  }
+
+  const totalAddedPlayers = next.filter(e => !prevById.has(e.entityId)).length;
+  const totalRemovedPlayers = previous.filter(e => !nextById.has(e.entityId)).length;
+  const parts: string[] = [];
+  if (totalAddedPlayers) parts.push(`新增选手 ${totalAddedPlayers} 位`);
+  if (totalRemovedPlayers) parts.push(`删除选手 ${totalRemovedPlayers} 位`);
+  if (addedNameCount || removedNameCount) {
+    const segs: string[] = [];
+    if (addedNameCount) segs.push(`+${addedNameCount}`);
+    if (removedNameCount) segs.push(`-${removedNameCount}`);
+    parts.push(`别名 ${segs.join('/')}`);
+  }
+  if (addedGameIdCount || removedGameIdCount) {
+    const segs: string[] = [];
+    if (addedGameIdCount) segs.push(`+${addedGameIdCount}`);
+    if (removedGameIdCount) segs.push(`-${removedGameIdCount}`);
+    parts.push(`游戏ID ${segs.join('/')}`);
+  }
+
+  return {
+    addedPlayers,
+    removedPlayers,
+    updatedPlayers,
+    counts: {
+      addedPlayers: totalAddedPlayers,
+      removedPlayers: totalRemovedPlayers,
+      addedNames: addedNameCount,
+      removedNames: removedNameCount,
+      addedGameIds: addedGameIdCount,
+      removedGameIds: removedGameIdCount,
+    },
+    summary: parts.length ? parts.join(' · ') : '无内容变化',
+  };
+}
+
 function saveLibrarySnapshot(
   db: Database.Database,
   revision: number,
@@ -187,12 +315,30 @@ function saveLibrarySnapshot(
   redirects: readonly EntityRedirect[],
   now: number,
   source: string,
+  diff?: LibraryPublishDiff,
 ) {
-  db.prepare(`INSERT INTO player_library_snapshots (revision, created_at, source, entities_json, redirects_json)
-    VALUES (?, ?, ?, ?, ?)`).run(revision, now, source, JSON.stringify(entities), JSON.stringify(redirects));
+  db.prepare(`INSERT INTO player_library_snapshots (revision, created_at, source, entities_json, redirects_json, diff_json)
+    VALUES (?, ?, ?, ?, ?, ?)`).run(
+    revision,
+    now,
+    source,
+    JSON.stringify(entities),
+    JSON.stringify(redirects),
+    JSON.stringify(diff ?? {}),
+  );
   // Keep latest 50 snapshots so rollback is always fast and storage stays tiny.
   db.prepare(`DELETE FROM player_library_snapshots
     WHERE id NOT IN (SELECT id FROM player_library_snapshots ORDER BY id DESC LIMIT 50)`).run();
+}
+
+export interface LibrarySnapshotActor {
+  kind: 'client_admin' | 'admin' | 'rollback';
+  deviceId?: string;
+  licenseId?: number;
+  broadcasterName?: string;
+  licenseLabel?: string;
+  groupName?: string;
+  maskedKey?: string;
 }
 
 export interface LibrarySnapshotSummary {
@@ -202,20 +348,74 @@ export interface LibrarySnapshotSummary {
   source: string;
   entityCount: number;
   gameIdCount: number;
+  diff: LibraryPublishDiff | null;
+  actor: LibrarySnapshotActor;
+}
+
+function maskLicenseKeyPreview(rawKey: string): string {
+  const s = rawKey.trim();
+  if (s.length <= 8) return s;
+  if (s.length <= 14) return `${s.slice(0, 4)}****${s.slice(-4)}`;
+  return `${s.slice(0, 8)}****${s.slice(-4)}`;
+}
+
+function resolveSnapshotActor(db: Database.Database, source: string): LibrarySnapshotActor {
+  if (source.startsWith('rollback:')) return { kind: 'rollback' };
+  if (!source.startsWith('client_admin:')) return { kind: 'admin' };
+  const rest = source.slice('client_admin:'.length);
+  const licMatch = rest.match(/^(.+?):lic#(\d+)$/);
+  const deviceId = licMatch ? licMatch[1] : rest;
+  const explicitLicenseId = licMatch ? Number(licMatch[2]) : null;
+  const actor: LibrarySnapshotActor = { kind: 'client_admin', deviceId };
+  try {
+    const licRow = (explicitLicenseId
+      ? db.prepare(`SELECT id, label, broadcaster_group_name, key_ciphertext, key_hash FROM licenses WHERE id = ? LIMIT 1`).get(explicitLicenseId)
+      : db.prepare(`SELECT id, label, broadcaster_group_name, key_ciphertext, key_hash FROM licenses WHERE bound_device_id = ? ORDER BY library_admin DESC, id DESC LIMIT 1`).get(deviceId)
+    ) as {
+      id: number;
+      label: string | null;
+      broadcaster_group_name: string | null;
+      key_ciphertext: string | null;
+      key_hash: string;
+    } | undefined;
+    if (licRow) {
+      actor.licenseId = licRow.id;
+      if (licRow.label && licRow.label.trim()) actor.licenseLabel = licRow.label.trim();
+      if (licRow.broadcaster_group_name && licRow.broadcaster_group_name.trim()) {
+        actor.groupName = licRow.broadcaster_group_name.trim();
+      }
+      if (licRow.key_ciphertext) {
+        try {
+          actor.maskedKey = maskLicenseKeyPreview(decryptLicenseKey(db, licRow.key_ciphertext, licRow.key_hash));
+        } catch { /* vault unavailable */ }
+      }
+    }
+    const linkRow = (actor.licenseId
+      ? db.prepare(`SELECT broadcaster_name FROM broadcaster_license_links WHERE license_id = ? ORDER BY updated_at DESC LIMIT 1`).get(actor.licenseId)
+      : undefined
+    ) as { broadcaster_name: string } | undefined
+      ?? (db.prepare(`SELECT broadcaster_name FROM broadcaster_license_links WHERE license_device_id = ? ORDER BY updated_at DESC LIMIT 1`).get(deviceId) as { broadcaster_name: string } | undefined);
+    if (linkRow?.broadcaster_name?.trim()) {
+      actor.broadcasterName = linkRow.broadcaster_name.trim();
+    }
+  } catch { /* ignore attribution errors */ }
+  return actor;
 }
 
 export function listLibrarySnapshots(db: Database.Database): LibrarySnapshotSummary[] {
-  const rows = db.prepare(`SELECT id, revision, created_at, source, entities_json
+  const rows = db.prepare(`SELECT id, revision, created_at, source, entities_json, diff_json
     FROM player_library_snapshots ORDER BY id DESC LIMIT 50`).all() as Array<{
     id: number;
     revision: number;
     created_at: number;
     source: string;
     entities_json: string;
+    diff_json?: string;
   }>;
   return rows.map(row => {
     let entityCount = 0;
     let gameIdCount = 0;
+    let diff: LibraryPublishDiff | null = null;
     try {
       const parsed = JSON.parse(row.entities_json) as PlayerEntity[];
       if (Array.isArray(parsed)) {
@@ -223,7 +423,24 @@ export function listLibrarySnapshots(db: Database.Database): LibrarySnapshotSumm
         gameIdCount = parsed.reduce((sum, item) => sum + (Array.isArray(item.gameIds) ? item.gameIds.length : 0), 0);
       }
     } catch { /* ignore malformed */ }
-    return { id: row.id, revision: row.revision, createdAt: row.created_at, source: row.source, entityCount, gameIdCount };
+    try {
+      if (row.diff_json && row.diff_json !== '{}') {
+        const parsedDiff = JSON.parse(row.diff_json) as LibraryPublishDiff;
+        if (parsedDiff && typeof parsedDiff === 'object' && parsedDiff.counts) {
+          diff = parsedDiff;
+        }
+      }
+    } catch { /* ignore malformed */ }
+    return {
+      id: row.id,
+      revision: row.revision,
+      createdAt: row.created_at,
+      source: row.source,
+      entityCount,
+      gameIdCount,
+      diff,
+      actor: resolveSnapshotActor(db, row.source),
+    };
   });
 }
 
@@ -311,7 +528,8 @@ function publishEntities(db: Database.Database, entities: PlayerEntity[], previo
     changed = true;
   }
   if (changed) {
-    saveLibrarySnapshot(db, prevRevision, previous, beforeRedirects, now, snapshotSource);
+    const publishDiff = computeLibraryDiff(previous, entities);
+    saveLibrarySnapshot(db, prevRevision, previous, beforeRedirects, now, snapshotSource, publishDiff);
     db.prepare('UPDATE player_library_meta SET revision=revision+1 WHERE id=1').run();
   }
   const revision = (db.prepare('SELECT revision FROM player_library_meta WHERE id=1').get() as { revision: number }).revision;
@@ -325,26 +543,54 @@ function publishEntities(db: Database.Database, entities: PlayerEntity[], previo
   }
   return revision;
 }
+export interface DeleteEntityOptions {
+  purgeClients?: boolean;
+  cooldownDays?: number | null;
+}
+
 export function mutatePublicLibrary(db: Database.Database, revision: number, now: number,
-  mode: 'create' | 'replace' | 'delete' | 'import', incoming: PlayerEntity[], entityId?: string) {
+  mode: 'create' | 'replace' | 'delete' | 'import', incoming: PlayerEntity[], entityId?: string,
+  deleteOptions?: DeleteEntityOptions) {
   return db.transaction(() => {
     const current = requireLibraryRevision(db, revision);
     if (incoming.some(entity => current.entityRedirects.some(item => item.fromEntityId === entity.entityId))) {
       throw new LibraryAdminError(409, 'retired_entity_id');
     }
     const id = entityId ?? incoming[0]?.entityId;
+    const deletedEntity = mode === 'delete' ? current.entities.find(entity => entity.entityId === id) : undefined;
     const found = current.entities.some(entity => entity.entityId === id);
     if (mode === 'create' && found) throw new LibraryAdminError(409, 'entity_already_exists');
     if ((mode === 'replace' || mode === 'delete') && !found) throw new LibraryAdminError(404, 'entity_not_found');
-    if (mode === 'delete' && current.entityRedirects.some(item => item.toEntityId === id)) {
-      throw new LibraryAdminError(409, 'entity_has_redirects');
-    }
     const projected = mode === 'import' ? additiveEntities(current.entities, incoming)
       : [...current.entities.filter(entity => mode === 'create' || entity.entityId !== id), ...incoming];
-    const nextRevision = publishEntities(db, projected, current.entities, now);
+    const keptRedirects = mode === 'delete'
+      ? current.entityRedirects.filter(item => item.toEntityId !== id && item.fromEntityId !== id)
+      : undefined;
+    const nextRevision = publishEntities(db, projected, current.entities, now, keptRedirects);
+    let purgedRuleCount = 0;
+    if (mode === 'delete' && deletedEntity && deleteOptions?.purgeClients) {
+      const cooldownDays = deleteOptions.cooldownDays === undefined ? 30 : deleteOptions.cooldownDays;
+      const seenNames = new Set<string>();
+      for (const name of deletedEntity.names) {
+        const clean = name.trim();
+        if (!clean) continue;
+        const norm = key(clean);
+        if (seenNames.has(norm)) continue;
+        seenNames.add(norm);
+        createRejectionRule(db, {
+          kind: 'player',
+          entityId: deletedEntity.entityId,
+          targetName: clean,
+          value: '',
+          cooldownDays,
+          clientDelete: true,
+        }, now);
+        purgedRuleCount += 1;
+      }
+    }
     const published = listPlayerLibrary(db);
     const targetId = published.entityRedirects.find(item => item.fromEntityId === incoming[0]?.entityId)?.toEntityId ?? incoming[0]?.entityId;
-    return { revision: nextRevision, entity: published.entities.find(entity => entity.entityId === targetId) };
+    return { revision: nextRevision, entity: published.entities.find(entity => entity.entityId === targetId), purgedRuleCount };
   }).immediate();
 }
 
@@ -482,6 +728,9 @@ export function readAdminSubmission(db: Database.Database, id: number, publicEnt
 export interface DeviceSubmissionRecord {
   id: number;
   status: 'pending' | 'approved' | 'rejected';
+  isDirectPublish?: boolean;
+  publishedRevision?: number;
+  diff?: LibraryPublishDiff;
   createdAt: number;
   reviewedAt: number | null;
   reviewReason: string | null;
@@ -508,12 +757,63 @@ export function listDeviceSubmissions(db: Database.Database, deviceId: string, l
     review_reason: string | null;
     review_note?: string;
   }>;
+  type ParsedSubmissionPayload = {
+    kind?: string;
+    revision?: number;
+    diff?: LibraryPublishDiff;
+    entities?: Array<{ names?: string[]; gameIds?: string[] }>;
+  };
   return rows.map(row => {
-    let entities: Array<{ names?: string[]; gameIds?: string[] }> = [];
+    let parsedPayload: ParsedSubmissionPayload | null = null;
     try {
-      const parsed = JSON.parse(row.payload_json) as { entities?: Array<{ names?: string[]; gameIds?: string[] }> };
-      if (Array.isArray(parsed?.entities)) entities = parsed.entities;
+      parsedPayload = JSON.parse(row.payload_json) as ParsedSubmissionPayload;
     } catch { /* ignore */ }
+
+    if (row.review_reason === 'admin_direct_publish' || parsedPayload?.kind === 'admin_direct_publish') {
+      const diff = parsedPayload?.diff;
+      const publishedRevision = typeof parsedPayload?.revision === 'number' ? parsedPayload.revision : undefined;
+      const addedPreview: Array<{ playerName: string; gameIds: string[] }> = [];
+      const deleteRequests: Array<{ playerName: string; gameId: string }> = [];
+      if (diff) {
+        for (const p of diff.addedPlayers.slice(0, 12)) {
+          addedPreview.push({ playerName: `新增选手：${p.playerName}`, gameIds: p.gameIds.slice(0, 8) });
+        }
+        for (const u of diff.updatedPlayers.slice(0, 20)) {
+          if (u.addedGameIds.length || u.addedNames.length) {
+            const items = [...u.addedNames.map(n => `别名:${n}`), ...u.addedGameIds];
+            addedPreview.push({ playerName: u.playerName, gameIds: items.slice(0, 8) });
+          }
+          for (const g of u.removedGameIds.slice(0, 15)) {
+            deleteRequests.push({ playerName: u.playerName, gameId: g });
+          }
+          for (const n of u.removedNames.slice(0, 10)) {
+            deleteRequests.push({ playerName: u.playerName, gameId: `别名:${n}` });
+          }
+        }
+        for (const r of diff.removedPlayers.slice(0, 12)) {
+          deleteRequests.push({ playerName: r.playerName, gameId: `删除整位选手（原含 ${r.gameIds.length} 个游戏ID）` });
+        }
+      }
+      return {
+        id: row.id,
+        status: 'approved',
+        isDirectPublish: true,
+        publishedRevision,
+        diff,
+        createdAt: row.created_at,
+        reviewedAt: row.reviewed_at,
+        reviewReason: row.review_reason,
+        reviewNote: row.review_note ?? '',
+        addedEntityCount: diff?.counts.addedPlayers ?? 0,
+        addedGameIdCount: diff?.counts.addedGameIds ?? 0,
+        deleteRequestCount: (diff?.counts.removedGameIds ?? 0) + (diff?.counts.removedPlayers ?? 0),
+        addedPreview,
+        deleteRequests,
+        summary: diff?.summary || '管理员直写发布',
+      };
+    }
+
+    const entities = Array.isArray(parsedPayload?.entities) ? parsedPayload.entities : [];
     const rawDeletes = parseRawDeleteRequests(row.delete_requests_json);
     let addedGameIdCount = 0;
     const addedPreview: Array<{ playerName: string; gameIds: string[] }> = [];
@@ -617,9 +917,17 @@ export function adminPublishPlayerLibrary(
   rawEntities: Array<{ entityId?: string; names: string[]; gameIds: string[] }>,
   now: number,
   source = 'client_admin',
+  deviceId?: string,
+  baseRevision?: number,
 ) {
   return db.transaction(() => {
     const current = listPlayerLibrary(db);
+    if (typeof baseRevision === 'number' && Number.isFinite(baseRevision) && current.revision > baseRevision) {
+      throw new LibraryAdminError(409, 'stale_revision', [], {
+        serverRevision: current.revision,
+        baseRevision,
+      });
+    }
     // Re-bind anonymous entities by unique existing public name/alias so stable public cloudIds are preserved!
     const publicOwnersByName = new Map<string, Set<string>>();
     for (const entity of current.entities) {
@@ -693,10 +1001,35 @@ export function adminPublishPlayerLibrary(
     );
     const nextRevision = publishEntities(db, prepared, current.entities, now, keptRedirects, new Set(), source);
     const published = listPlayerLibrary(db);
+    const diff = computeLibraryDiff(current.entities, published.entities);
+    const hasChanges = (
+      diff.counts.addedPlayers + diff.counts.removedPlayers +
+      diff.counts.addedNames + diff.counts.removedNames +
+      diff.counts.addedGameIds + diff.counts.removedGameIds
+    ) > 0;
+    if (deviceId && hasChanges) {
+      const removedList: Array<{ entityId: string; playerName: string; gameId: string }> = [];
+      for (const u of diff.updatedPlayers) {
+        for (const g of u.removedGameIds) removedList.push({ entityId: '', playerName: u.playerName, gameId: g });
+      }
+      db.prepare(`INSERT INTO player_library_submissions
+        (device_id, payload_json, delete_requests_json, status, created_at, reviewed_at, review_reason, review_note, client_visible)
+        VALUES (?, ?, ?, 'approved', ?, ?, 'admin_direct_publish', ?, 1)`).run(
+        deviceId,
+        JSON.stringify({ kind: 'admin_direct_publish', revision: nextRevision, diff, entities: [] }),
+        JSON.stringify(removedList),
+        now,
+        now,
+        `管理员直写免审生效（版本 v${nextRevision}）`,
+      );
+    }
     return {
       revision: nextRevision,
       entityCount: published.entities.length,
       gameIdCount: published.entities.reduce((sum, entity) => sum + entity.gameIds.length, 0),
+      changed: hasChanges,
+      diffSummary: diff.summary,
+      diff,
     };
   }).immediate();
 }

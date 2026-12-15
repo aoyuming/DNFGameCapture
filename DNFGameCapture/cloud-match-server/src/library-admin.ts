@@ -11,6 +11,10 @@ import {
 import { listActiveRejectionRules } from './library-rejection-rules.js';
 
 const guarded = z.object({ revision: revisionSchema }).strict();
+const deleteEntityBody = guarded.extend({
+  purgeClients: z.boolean().optional(),
+  cooldownDays: z.number().int().min(1).max(3650).nullable().optional(),
+});
 const writeEntity = guarded.extend({ entity: adminEntitySchema });
 const importBody = guarded.extend({ text: z.string().min(1) });
 const submissionRef = z.object({ id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER), submissionRevision: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
@@ -139,8 +143,14 @@ export function createLibraryAdminApi(db: Database.Database, now: () => number) 
     response.json({ ok: true, ...mutatePublicLibrary(db, body.revision, now(), 'replace', parseAdminEntities({ entities: [{ ...body.entity, entityId: id }] }), id) });
   });
   router.delete('/entities/:entityId', (request, response) => {
-    const id = parse(entityIdSchema, request.params.entityId); const body = parse(guarded, request.body);
-    response.json({ ok: true, ...mutatePublicLibrary(db, body.revision, now(), 'delete', [], id) });
+    const id = parse(entityIdSchema, request.params.entityId); const body = parse(deleteEntityBody, request.body);
+    response.json({
+      ok: true,
+      ...mutatePublicLibrary(db, body.revision, now(), 'delete', [], id, {
+        purgeClients: body.purgeClients ?? false,
+        cooldownDays: body.cooldownDays,
+      }),
+    });
   });
   router.post('/import/preview', (request, response) => {
     const body = parse(importBody, request.body); const entities = parseLibraryImport(body.text);
