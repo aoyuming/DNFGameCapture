@@ -969,7 +969,10 @@ export const LIBRARY_ADMIN_JS = String.raw`
   }
 
   function isAddition(item) {
-    return item.valid && !item.conflicts.length && (item.addedEntityCount === undefined || item.addedEntityCount + item.updatedEntityCount > 0);
+    return item.valid
+      && !item.conflicts.length
+      && !(Array.isArray(item.deleteRequests) && item.deleteRequests.length > 0)
+      && (item.addedEntityCount === undefined || item.addedEntityCount + item.updatedEntityCount > 0);
   }
   function changeSummary(item) {
     const base = item.addedEntityCount === undefined ? item.entities.length + ' 个实体' :

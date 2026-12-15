@@ -2,7 +2,7 @@
 
 > 本文档随每次重要 Git 提交同步更新，专门记录代码里看不出来或极易踩坑的环境约定、架构约束与近期改动，方便下一位 AI 快速接手，不走回头路。
 >
-> **最后更新**：2026-12-15（当前客户端开发版本：v6.1.1 / 分支 `codex/editable-seat-label-txt-prefix`）
+> **最后更新**：2026-12-15（当前客户端版本：v6.1.2 / 分支 `codex/editable-seat-label-txt-prefix`）
 
 ---
 
@@ -22,6 +22,9 @@
   - 前端源码位于 `DNFGameCapture\web前端\{index.html, main.js, style.css}`；
   - 运行时实际读取 `C:\Users\BRO\source\repos\DNFGameCapture\x64\Release\web前端\`；
   - **每次改完前端文件必须同步复制到 `x64\Release\web前端\`**（纯前端改动无需重新编译 EXE，刷新或重开软件即生效）。
+- **客户端发版与打包注意事项**：
+  - 升级版本号需同步更新：`DNFGameCaptureDlg.h`（`CURRENT_VERSION`）、`DNFGameCapture.rc`（**UTF-16LE BOM，编辑时务必保持编码不破坏中文资源**）、`web前端/index.html` 与 `main.js`（`WEB_LAYOUT_VERSION` 及 `?v=` 缓存参数）、`scripts/build-and-package-client.ps1`、`scripts/package-production-client.ps1`、`scripts/installer/DNFGameCapture-setup.iss`、`README.md` 与 `DNFGameCapture/README.md`。
+  - 使用 `powershell -ExecutionPolicy Bypass -File scripts\package-production-client.ps1 -ClientVersion '6.1.2'` 生成 `C:\Users\BRO\source\repos\DNFGameCapture\x64\Release\update_v612.zip`（脚本会自动校验 EXE `FileVersion`、生产 OSS manifest、`web前端/` SHA256 与音频文件）。
 - **本机客户端 SQLite 位置**：`C:\Users\BRO\AppData\Roaming\DNFGameCapture\production\player_library.db`（测试时请用临时目录隔离，切勿直接改脏此库）。
 
 ### 1.2 服务端构建与一键部署（`cloud-match-server`）
@@ -74,6 +77,13 @@
     - 本地新增的游戏 ID / 别名 / 临时选手 → 保留不丢；若与云端新选手重名则以云端为主体自动融合并保留本地游戏 ID；
     - 本地删除的游戏 ID / 别名 / 选手 → 若云端同时升版本（未改该条目），同步时保持已删不被塞回；
     - 只有用户手动勾选「完全以云端覆盖本地」时才发送 `strict: true`（注入 `strictCloudMirror: true`），清空本地未发布改动 100% 镜像云端。
+- **客户端发布与审核防坑规则（v6.1.2 新增硬约束）**：
+  - `/api/v2/player-library/submit` 对命中已有公共选手的投稿**只存增量**（仅保留 `anchorName` + 新增别名/游戏 ID，丢弃未改动选手和旧游戏 ID），避免主播 1 / 管理员先删 `A` 后再审主播 2 新增 `B` 时把 `A` 复活；
+  - 后台 `library-admin-page.ts` 的 `isAddition()` 必须排除 `deleteRequests.length > 0` 的投稿，防止「一键通过新增」误执行混在里面的删除申请；
+  - `publishEntities` 每次发布都会调用 `revokeRestoredRejectionRules()`：历史回滚或管理员重新恢复曾被删除的选手 / 游戏 ID / 别名时，自动撤销对应的 `player_library_rejected_additions` 静默/客户端清理规则并升版本；
+  - 混合投稿因冲突部分通过并执行 `deleteRequests` 后，必须把该条待审记录的 `delete_requests_json` 清空为 `'[]'`；单条驳回（`rejectAdminAddition`）与冲突合并（`resolveAdminConflictGroups`）不可在仍有 `deleteRequests` 时提前结单；
+  - `web前端/main.js` 的全部 3 个游戏 ID 编辑/改名入口（铅笔改名 `cmd_identity_rename_id`、展开批量编辑保存 `.identity-id-save`、主面板 `updateAliasForPlayer`）在归一化后旧 ID ≠ 新 ID 时必须调用 `recordPendingGameIdDelete`（纯大小写修改不登记删除）；
+  - `DNFGameCaptureDlg.cpp` 管理员直写时绕过本地内容去重器 `m_playerLibraryPushTracker.ShouldSkip`，交由服务端校验 `baseRevision` 与精确 diff（无变化返回 `changed: false`）。
 - **后台删除选手防复活**：
   - `mutatePublicLibrary(..., 'delete')` 已允许删除承接过历史合并重定向的选手（自动清理悬空重定向并留存快照）；
   - 后台删除弹窗默认勾选 `purgeClients: true`，会为被删选手的所有名称写入 `player_library_rejected_additions (kind='player', client_delete=1)`，客户端同步时通过 `deletedAdditions` 彻底清除残留，旧投稿也无法再顶回。
@@ -102,20 +112,16 @@
 
 ---
 
-## 4. 本次提交（2026-12-15）核心变更与验证摘要
+## 4. 近期提交（2026-12-15 v6.1.2）核心变更与验证摘要
 
-- **SQLite 自动迁移新增列**（`cloud-match-server/src/db.ts`）：
+- **v6.1.2 同步与审核 6+2 项漏洞修复 + 客户端发版**：
+  - 服务端：`v2-api.ts`（待审投稿增量存储防复活）、`library-admin-page.ts`（`isAddition` 排除带删除申请投稿）、`library-rejection-rules.ts` & `library-admin-data.ts`（回滚/恢复自动撤销冲突清理规则、部分通过清空 `delete_requests_json`、单条驳回与冲突合并保留待审删除申请）；已部署至 `47.109.149.111` 并验证 `18880/18881` 健康检查通过；
+  - 客户端：`web前端/main.js`（3 个游戏 ID 改名/编辑入口自动登记旧 ID 删除申请）、`DNFGameCaptureDlg.cpp`（管理员直写跳过本地内容签名误拦并提示 `changed: false`）；版本号升至 `6.1.2`（`FileVersion 6.1.2.0`、`WEB_LAYOUT_VERSION 20261215-6.1.2-1`），已打包 `x64\Release\update_v612.zip`；
+  - 自动化验证：10/10 专项集成测试全通过（涵盖先删 A 后审 B、管理员直写删 X 后审 Y、纯别名增量与去重、`isAddition` 过滤、回滚/重加自动撤规则、前端 3 处改名删除登记、管理员重复发布 `changed: false`、部分通过清空 `delete_requests_json`、单条驳回保留删除申请）。
+- **SQLite 自动迁移列**（`cloud-match-server/src/db.ts`）：
   - `licenses`：`broadcaster_group_id TEXT`, `broadcaster_group_name TEXT`
   - `player_library_snapshots`：`diff_json TEXT NOT NULL DEFAULT '{}'`
-- **已完成自动化测试（27 / 27 全通过）**：
-  - 服务端集成测试 8 项（三后台 JS 语法、卡密分组与防反弹、全员同步标记、直写明细与归属人、版本乐观锁 `409 stale_revision`、删除带重定向选手+全员清理墓碑、快照回滚、权限隔离）；
-  - 客户端 C++ 真实 `PlayerLibraryDatabase.cpp` + SQLite 同步测试 9 项（首次同步、共用游戏 ID、云端删别名/ID 保留本地 ID、本机删 ID 后遇云端升版本的三方合并、后台合并保留本地私藏 ID、后台拆开清洗 `groups`、墓碑清理、重名自动融合、严格覆盖）；
-  - 四角色（管理员1 / 管理员2 / 审稿员 / 普通主播）真实服务端 + 真实 C++ 客户端并发冲突联调 6 项；
-  - 前端 `uniqueAliasArray` 1:1 保留验证与线上 `18880/18881` 健康冒烟 4 项。
+- **前期基线验证**：管理后台三页重构、三方合并同步、四角色并发冲突与实时同步历史记录（27/27 + 实时同步 socket 集成测试均已通过）。
 - **遗留可选待办**（用户尚未要求，按需提出即可）：
   - 后台 `/admin/library` 选手别名标签上可增加一键「✂️ 拆出为独立选手」按钮；
-  - 准备对外发布新版客户端时，升级版本号并重新编译打包。
-
-### 2026-12-15 管理后台补充修复
-- **密钥管理页**：主播合并组默认全部收起，移除「首次自动展开第一个多卡组」逻辑（此前收起唯一展开组后集合为空，会被立即自动重新展开）。
-- **24 小时同步记录**：`sync:realtime:start` 成功建立关系且有源快照时，服务端补写一条 `sync_history`（`sync_type='realtime'`）；同步一次仍由客户端 `sync:record` 写入。已用真实 socket.io 双设备集成测试验证（实时同步开始即产生记录、停止后保留、同步一次记录不受影响），并已部署到线上验证 `18880/18881` 健康检查通过。
+  - 如需给分组管理接口补 `revision` / `requestId` 幂等锁，或将 `sync_state.authKey` 改为按需拉取，可后续排期。

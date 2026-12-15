@@ -89,7 +89,7 @@ let pendingAliasPopoverName = '';
 let pendingAliasPopoverInput = null;
 let activeAliasPopoverInput = null;
 let ignoreNextDocumentClickUntil = 0;
-const WEB_LAYOUT_VERSION = '20261214-6.1.1-10';
+const WEB_LAYOUT_VERSION = '20261215-6.1.2-1';
 
 const PENDING_DELETE_GAME_IDS_STORAGE_KEY = 'dnf_pending_delete_game_ids_v1';
 let pendingDeleteGameIdRequests = [];
@@ -6775,9 +6775,21 @@ function promptIdentityIdChange(groupId, name, action, index = -1) {
                 openPrompt(next, '该游戏ID已存在');
                 return;
             }
-            if (next !== ids[index]) sendPlayerIdentityCommand('cmd_identity_rename_id', {
-                name: group ? group.names[0] : name, oldId: ids[index], newId: next, revision
-            });
+            const oldId = ids[index];
+            if (next !== oldId) {
+                const ownerName = group ? (group.names[0] || name) : name;
+                const ownerCloudId = entry?.cloudId || '';
+                const normOld = String(oldId || '').normalize('NFC').trim().toLowerCase();
+                const normNew = next.normalize('NFC').trim().toLowerCase();
+                if (normOld && normOld !== normNew) {
+                    recordPendingGameIdDelete(ownerName, oldId, ownerCloudId);
+                }
+                cancelPendingGameIdDelete(ownerName, next);
+                updateSubmissionHistoryButtonBadge();
+                sendPlayerIdentityCommand('cmd_identity_rename_id', {
+                    name: group ? group.names[0] : name, oldId, newId: next, revision
+                });
+            }
             return;
         }
         if (action === 'add') {
@@ -6911,6 +6923,20 @@ document.getElementById('identity-detail-pane')?.addEventListener('click', event
             showAlert('至少保留一个有效游戏ID。');
             return;
         }
+        const saveGroup = groupId ? playerIdentityState.groups.find(item => item.groupId === groupId) : null;
+        const saveEntry = saveGroup || findIdentityEntryByName(name);
+        const ownerName = saveGroup ? (saveGroup.names[0] || name) : name;
+        const ownerCloudId = saveEntry?.cloudId || '';
+        const prevIds = Array.isArray(saveEntry?.ids) ? saveEntry.ids : [];
+        const nextKeySet = new Set(ids.map(v => String(v || '').normalize('NFC').trim().toLowerCase()));
+        for (const oldId of prevIds) {
+            const normOld = String(oldId || '').normalize('NFC').trim().toLowerCase();
+            if (normOld && !nextKeySet.has(normOld)) {
+                recordPendingGameIdDelete(ownerName, oldId, ownerCloudId);
+            }
+        }
+        for (const newId of ids) cancelPendingGameIdDelete(ownerName, newId);
+        updateSubmissionHistoryButtonBadge();
         rememberIdentityEditorDraft(editor);
         sendPlayerIdentityCommand('cmd_identity_update_ids',
             { groupId, name, ids, draftKey: editor.dataset.editorKey });
@@ -7016,6 +7042,9 @@ function bindAliasToPlayer(playerName, aliasName) {
     if (!playerName || !aliasClean || !canEditPlayerLibrary()) return false;
     const group = getIdentityGroupForName(playerName);
     const entry = findIdentityEntryByName(playerName);
+    const ownerName = group ? (group.names[0] || playerName) : playerName;
+    cancelPendingGameIdDelete(ownerName, aliasClean);
+    updateSubmissionHistoryButtonBadge();
     const ids = uniqueAliasArray(group?.ids || entry?.ids || getAliasesForPlayerName(playerName));
     mergeAliasIntoArray(ids, aliasClean);
     if (entry) return sendPlayerIdentityCommand('cmd_identity_update_ids', {
@@ -7035,6 +7064,15 @@ function updateAliasForPlayer(playerName, oldAlias, newAlias) {
 
     const group = getIdentityGroupForName(playerName);
     const entry = findIdentityEntryByName(playerName);
+    const ownerName = group ? (group.names[0] || playerName) : playerName;
+    const ownerCloudId = entry?.cloudId || group?.cloudId || '';
+    const normOld = oldClean.normalize('NFC').trim().toLowerCase();
+    const normNew = newClean.normalize('NFC').trim().toLowerCase();
+    if (normOld && normOld !== normNew) {
+        recordPendingGameIdDelete(ownerName, oldClean, ownerCloudId);
+    }
+    cancelPendingGameIdDelete(ownerName, newClean);
+    updateSubmissionHistoryButtonBadge();
     const ids = removeAliasFromArray(group?.ids || entry?.ids || getAliasesForPlayerName(playerName), oldClean);
     mergeAliasIntoArray(ids, newClean);
     if (entry) return sendPlayerIdentityCommand('cmd_identity_update_ids', {

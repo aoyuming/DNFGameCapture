@@ -11,6 +11,7 @@ import {
   createRejectionRule,
   listActiveRejectionRules,
   revokeRejectionRule,
+  revokeRestoredRejectionRules,
   type CreateRejectionRuleInput,
   type RejectionRule,
 } from './library-rejection-rules.js';
@@ -527,9 +528,12 @@ function publishEntities(db: Database.Database, entities: PlayerEntity[], previo
       ON CONFLICT(entity_id) DO UPDATE SET evidence_json=excluded.evidence_json`).run(row.id, row.json);
     changed = true;
   }
+  const revokedRuleCount = revokeRestoredRejectionRules(db, entities, now);
   if (changed) {
     const publishDiff = computeLibraryDiff(previous, entities);
     saveLibrarySnapshot(db, prevRevision, previous, beforeRedirects, now, snapshotSource, publishDiff);
+    db.prepare('UPDATE player_library_meta SET revision=revision+1 WHERE id=1').run();
+  } else if (revokedRuleCount > 0) {
     db.prepare('UPDATE player_library_meta SET revision=revision+1 WHERE id=1').run();
   }
   const revision = (db.prepare('SELECT revision FROM player_library_meta WHERE id=1').get() as { revision: number }).revision;
@@ -887,7 +891,8 @@ export function rejectAdminAddition(db: Database.Database, now: number, input: C
     let autoClosedSubmissionCount = 0;
     for (const submission of pending) {
       if (!submission.valid) continue;
-      if (submission.addedEntityCount === 0 && submission.updatedEntityCount === 0 && submission.conflicts.length === 0) {
+      if (submission.addedEntityCount === 0 && submission.updatedEntityCount === 0 &&
+        submission.conflicts.length === 0 && (submission.deleteRequests?.length ?? 0) === 0) {
         const row = db.prepare('SELECT payload_json FROM player_library_submissions WHERE id=?').get(submission.id) as
           { payload_json: string } | undefined;
         if (row) {
@@ -1153,12 +1158,14 @@ export function resolveAdminConflictGroups(db: Database.Database, revision: numb
           ...entity,
           entityId: entity.entityId ?? `submission-${submission.id}-${index}`,
         }]);
+      const hasPendingDeletes = (submission.deleteRequests?.length ?? 0) > 0;
+      const stillPending = remaining.length > 0 || hasPendingDeletes;
       db.prepare(`UPDATE player_library_submissions
         SET payload_json=?,status=?,reviewed_at=?,review_reason=? WHERE id=?`).run(
-        remaining.length ? JSON.stringify({ entities: remaining }) : row.payload_json,
-        remaining.length ? 'pending' : 'approved',
+        stillPending ? JSON.stringify({ entities: remaining }) : row.payload_json,
+        stillPending ? 'pending' : 'approved',
         now,
-        remaining.length ? 'admin_conflicts_partially_resolved' : 'admin_conflicts_resolved',
+        stillPending ? 'admin_conflicts_partially_resolved' : 'admin_conflicts_resolved',
         submission.id,
       );
       associatedEntityCount += acceptedIndexes.length;
@@ -1268,7 +1275,7 @@ export function reviewAdminSubmissions(db: Database.Database, revision: number, 
       const skipped = submission.entityTargets.map((id, index) => blocked.has(id) ? index : -1).filter(index => index >= 0);
       if (action === 'approve') acceptedEntityCount += submission.rawEntityCount - skipped.length;
       if (skipped.length) {
-        const row = db.prepare('SELECT payload_json FROM player_library_submissions WHERE id=?').get(submission.id) as { payload_json: string };
+        const row = db.prepare('SELECT payload_json, delete_requests_json FROM player_library_submissions WHERE id=?').get(submission.id) as { payload_json: string; delete_requests_json?: string };
         const raw = boundedJson(row.payload_json) as { entities: PlayerEntity[] };
         // Preserve the exact source before rewriting pending rows, including prior admin edits.
         db.prepare('INSERT OR IGNORE INTO player_library_submission_originals(submission_id,payload_json) VALUES(?,?)').run(submission.id, row.payload_json);
@@ -1280,12 +1287,17 @@ export function reviewAdminSubmissions(db: Database.Database, revision: number, 
             conflicts: conflicts.filter(conflict => conflict.entityIds.includes(entityId)) });
           return { ...source, entityId: submittedEntityId };
         });
-        const partial = skipped.length < submission.rawEntityCount;
-        db.prepare('UPDATE player_library_submissions SET payload_json=?,reviewed_at=?,review_reason=?,review_note=? WHERE id=?')
-          .run(partial ? JSON.stringify({ entities: remaining }) : row.payload_json, now,
+        const hadExecutedDeletes = action === 'approve' && (submission.deleteRequests?.length ?? 0) > 0;
+        const partial = skipped.length < submission.rawEntityCount || hadExecutedDeletes;
+        db.prepare('UPDATE player_library_submissions SET payload_json=?,delete_requests_json=?,reviewed_at=?,review_reason=?,review_note=? WHERE id=?')
+          .run(
+            skipped.length < submission.rawEntityCount ? JSON.stringify({ entities: remaining }) : row.payload_json,
+            action === 'approve' ? '[]' : (row.delete_requests_json ?? '[]'),
+            now,
             partial || submission.reviewReason === 'admin_partially_approved' ? 'admin_partially_approved' : 'admin_conflicts_pending',
-            partial ? '部分通过，冲突项待处理' : '存在冲突待处理',
-            submission.id);
+            partial ? (hadExecutedDeletes ? '部分通过（删除申请已执行），冲突项待处理' : '部分通过，冲突项待处理') : '存在冲突待处理',
+            submission.id,
+          );
         pendingIds.push(submission.id);
       } else {
         const delCount = (submission.deleteRequests ?? []).length;

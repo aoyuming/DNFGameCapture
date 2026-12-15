@@ -7947,6 +7947,14 @@ static bool DnfAdminPublishV2PlayerLibrary(const CString& endpoint,
         const auto rev = reply.value("revision", 0ULL);
         const auto entCount = reply.value("entityCount", 0ULL);
         const auto gidCount = reply.value("gameIdCount", 0ULL);
+        const bool changed = reply.value("changed", true);
+        if (!changed) {
+            resultMessage.Format(L"云端公共库内容与本地完全一致（版本 v%llu，共 %llu 位选手 / %llu 个游戏ID），无需重复发布。",
+                static_cast<unsigned long long>(rev),
+                static_cast<unsigned long long>(entCount),
+                static_cast<unsigned long long>(gidCount));
+            return true;
+        }
         const std::string diffSummaryUtf8 = reply.value("diffSummary", std::string());
         if (!diffSummaryUtf8.empty() && diffSummaryUtf8 != "无内容变化") {
             const CString diffText = CA2W(diffSummaryUtf8.c_str(), CP_UTF8);
@@ -9230,7 +9238,7 @@ void CDNFGameCaptureDlg::StartManualAliasDbSync(bool pull,
             }
             submittedSignature = dnf::player_library_sync::SubmissionSignature(
                 json::parse(submitRequest), std::string(CW2A(serverEndpoint, CP_UTF8)), serverDeviceId, keyUtf8);
-            if (!hasDeleteRequests && m_playerLibraryPushTracker.ShouldSkip(submittedSignature)) {
+            if (!m_cloudLibraryAdmin && !hasDeleteRequests && m_playerLibraryPushTracker.ShouldSkip(submittedSignature)) {
                 m_aliasManualSyncInFlight = false;
                 const CString message = L"本地游戏ID库没有变化，已跳过推送。";
                 SendCloudProgress(L"alias_manual", L"complete", 100, message);

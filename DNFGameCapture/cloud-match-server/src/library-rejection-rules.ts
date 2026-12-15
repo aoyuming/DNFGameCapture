@@ -188,6 +188,62 @@ export function revokeRejectionRule(
   return { revoked: true, revision };
 }
 
+export function revokeRestoredRejectionRules(
+  db: Database.Database,
+  liveEntities: readonly PlayerEntity[],
+  nowSec: number,
+): number {
+  const activeRules = listActiveRejectionRules(db, nowSec);
+  if (!activeRules.length || !liveEntities.length) return 0;
+
+  const liveById = new Map<string, { nameKeys: Set<string>; gameIdKeys: Set<string> }>();
+  const liveByName = new Map<string, Array<{ nameKeys: Set<string>; gameIdKeys: Set<string> }>>();
+  for (const entity of liveEntities) {
+    const entry = {
+      nameKeys: new Set(entity.names.map(normalizeKey)),
+      gameIdKeys: new Set(entity.gameIds.map(normalizeKey)),
+    };
+    liveById.set(entity.entityId, entry);
+    for (const nameKey of entry.nameKeys) {
+      const list = liveByName.get(nameKey) ?? [];
+      list.push(entry);
+      liveByName.set(nameKey, list);
+    }
+  }
+
+  let revokedCount = 0;
+  const stmt = db.prepare(
+    'UPDATE player_library_rejected_additions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+  );
+  for (const rule of activeRules) {
+    const matchedEntries: Array<{ nameKeys: Set<string>; gameIdKeys: Set<string> }> = [];
+    if (rule.entityId) {
+      const byId = liveById.get(rule.entityId);
+      if (byId) matchedEntries.push(byId);
+    }
+    const byName = liveByName.get(rule.targetNameNorm);
+    if (byName) {
+      for (const item of byName) {
+        if (!matchedEntries.includes(item)) matchedEntries.push(item);
+      }
+    }
+    if (!matchedEntries.length) continue;
+
+    let restored = false;
+    if (rule.kind === 'player') {
+      restored = true;
+    } else if (rule.kind === 'game_id' && rule.valueNorm) {
+      restored = matchedEntries.some(item => item.gameIdKeys.has(rule.valueNorm));
+    } else if (rule.kind === 'alias' && rule.valueNorm) {
+      restored = matchedEntries.some(item => item.nameKeys.has(rule.valueNorm));
+    }
+    if (restored) {
+      revokedCount += stmt.run(nowSec, rule.id).changes;
+    }
+  }
+  return revokedCount;
+}
+
 export function filterEntityByRejectionRules(
   entity: PlayerEntity,
   publicKeysById: ReadonlyMap<string, { names: Set<string>; gameIds: Set<string> }>,

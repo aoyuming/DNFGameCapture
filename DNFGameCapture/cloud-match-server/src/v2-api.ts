@@ -576,7 +576,43 @@ export function createV2Api(options: V2ApiOptions): Router {
         if (!hasEntityChanges && !validDeleteRequests.length) {
           return { ok: true, status: 'no_changes', ...counts };
         }
-        const storedEntities = hasEntityChanges ? effectiveEntities : [];
+        // Store only delta additions for matched existing public entities so approving an older
+        // submission later can never resurrect game IDs or aliases deleted in the meantime.
+        let storedEntities: PlayerEntity[] = [];
+        if (hasEntityChanges) {
+          const publicById = new Map(current.entities.map(entity => [entity.entityId, entity]));
+          const involvedIds = new Set<string>();
+          for (const conflict of projection.conflicts) {
+            for (const id of conflict.entityIds) involvedIds.add(id);
+          }
+          for (const group of projection.automaticGroups) {
+            for (const id of group) involvedIds.add(id);
+          }
+          for (let i = 0; i < effectiveEntities.length; i += 1) {
+            const ent = effectiveEntities[i];
+            const change = analysis.entityChanges[i];
+            if (!change) continue;
+            if (change.status === 'added' || involvedIds.has(ent.entityId)) {
+              storedEntities.push(ent);
+              continue;
+            }
+            if (change.status === 'updated') {
+              const pub = publicById.get(ent.entityId);
+              const anchorName = pub?.names[0] ?? ent.names[0];
+              const deltaNames = canonicalizeIdentifiers(
+                anchorName ? [anchorName, ...change.additions.names] : change.additions.names,
+              );
+              const deltaGameIds = [...change.additions.gameIds];
+              if (deltaNames.length > 0 && (change.additions.names.length > 0 || deltaGameIds.length > 0)) {
+                storedEntities.push({
+                  entityId: ent.entityId,
+                  names: deltaNames,
+                  gameIds: deltaGameIds,
+                });
+              }
+            }
+          }
+        }
         const signatureOf = createPendingSignature(current, evidence, activeRejections);
         const delSig = deleteRequestsSignature(validDeleteRequests);
         const pendingId = findPendingSubmission(options.db, session.deviceId, signatureOf(storedEntities, projection), signatureOf, delSig, current);
