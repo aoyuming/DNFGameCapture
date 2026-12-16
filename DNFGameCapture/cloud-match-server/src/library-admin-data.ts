@@ -549,6 +549,8 @@ function publishEntities(db: Database.Database, entities: PlayerEntity[], previo
 }
 export interface DeleteEntityOptions {
   purgeClients?: boolean;
+  silenceRemoved?: boolean;
+  clientDeleteRemoved?: boolean;
   cooldownDays?: number | null;
 }
 
@@ -561,7 +563,7 @@ export function mutatePublicLibrary(db: Database.Database, revision: number, now
       throw new LibraryAdminError(409, 'retired_entity_id');
     }
     const id = entityId ?? incoming[0]?.entityId;
-    const deletedEntity = mode === 'delete' ? current.entities.find(entity => entity.entityId === id) : undefined;
+    const previousEntity = (mode === 'delete' || mode === 'replace') ? current.entities.find(entity => entity.entityId === id) : undefined;
     const found = current.entities.some(entity => entity.entityId === id);
     if (mode === 'create' && found) throw new LibraryAdminError(409, 'entity_already_exists');
     if ((mode === 'replace' || mode === 'delete') && !found) throw new LibraryAdminError(404, 'entity_not_found');
@@ -570,12 +572,12 @@ export function mutatePublicLibrary(db: Database.Database, revision: number, now
     const keptRedirects = mode === 'delete'
       ? current.entityRedirects.filter(item => item.toEntityId !== id && item.fromEntityId !== id)
       : undefined;
-    const nextRevision = publishEntities(db, projected, current.entities, now, keptRedirects);
+    publishEntities(db, projected, current.entities, now, keptRedirects);
     let purgedRuleCount = 0;
-    if (mode === 'delete' && deletedEntity && deleteOptions?.purgeClients) {
+    if (mode === 'delete' && previousEntity && deleteOptions?.purgeClients) {
       const cooldownDays = deleteOptions.cooldownDays === undefined ? 30 : deleteOptions.cooldownDays;
       const seenNames = new Set<string>();
-      for (const name of deletedEntity.names) {
+      for (const name of previousEntity.names) {
         const clean = name.trim();
         if (!clean) continue;
         const norm = key(clean);
@@ -583,7 +585,7 @@ export function mutatePublicLibrary(db: Database.Database, revision: number, now
         seenNames.add(norm);
         createRejectionRule(db, {
           kind: 'player',
-          entityId: deletedEntity.entityId,
+          entityId: previousEntity.entityId,
           targetName: clean,
           value: '',
           cooldownDays,
@@ -591,10 +593,55 @@ export function mutatePublicLibrary(db: Database.Database, revision: number, now
         }, now);
         purgedRuleCount += 1;
       }
+    } else if (mode === 'replace' && previousEntity && deleteOptions?.silenceRemoved) {
+      const cooldownDays = deleteOptions.cooldownDays === undefined ? 30 : deleteOptions.cooldownDays;
+      const clientDelete = Boolean(deleteOptions.clientDeleteRemoved);
+      const afterPublish = listPlayerLibrary(db);
+      const resolvedId = afterPublish.entityRedirects.find(item => item.fromEntityId === id)?.toEntityId ?? id!;
+      const updatedEntity = afterPublish.entities.find(entity => entity.entityId === resolvedId);
+      const targetName = updatedEntity?.names[0] ?? previousEntity.names[0] ?? resolvedId;
+      const nextNameKeys = new Set((updatedEntity?.names ?? []).map(key));
+      const nextGameIdKeys = new Set((updatedEntity?.gameIds ?? []).map(key));
+
+      const seenRemovedNames = new Set<string>();
+      for (const oldName of previousEntity.names) {
+        const clean = oldName.trim();
+        if (!clean) continue;
+        const norm = key(clean);
+        if (nextNameKeys.has(norm) || seenRemovedNames.has(norm)) continue;
+        seenRemovedNames.add(norm);
+        createRejectionRule(db, {
+          kind: 'alias',
+          entityId: resolvedId,
+          targetName,
+          value: clean,
+          cooldownDays,
+          clientDelete,
+        }, now);
+        purgedRuleCount += 1;
+      }
+
+      const seenRemovedGameIds = new Set<string>();
+      for (const oldGid of previousEntity.gameIds) {
+        const clean = oldGid.trim();
+        if (!clean) continue;
+        const norm = key(clean);
+        if (nextGameIdKeys.has(norm) || seenRemovedGameIds.has(norm)) continue;
+        seenRemovedGameIds.add(norm);
+        createRejectionRule(db, {
+          kind: 'game_id',
+          entityId: resolvedId,
+          targetName,
+          value: clean,
+          cooldownDays,
+          clientDelete,
+        }, now);
+        purgedRuleCount += 1;
+      }
     }
     const published = listPlayerLibrary(db);
     const targetId = published.entityRedirects.find(item => item.fromEntityId === incoming[0]?.entityId)?.toEntityId ?? incoming[0]?.entityId;
-    return { revision: nextRevision, entity: published.entities.find(entity => entity.entityId === targetId), purgedRuleCount };
+    return { revision: published.revision, entity: published.entities.find(entity => entity.entityId === targetId), purgedRuleCount };
   }).immediate();
 }
 

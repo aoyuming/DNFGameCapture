@@ -15,7 +15,12 @@ const deleteEntityBody = guarded.extend({
   purgeClients: z.boolean().optional(),
   cooldownDays: z.number().int().min(1).max(3650).nullable().optional(),
 });
-const writeEntity = guarded.extend({ entity: adminEntitySchema });
+const writeEntity = guarded.extend({
+  entity: adminEntitySchema,
+  silenceRemoved: z.boolean().optional(),
+  clientDeleteRemoved: z.boolean().optional(),
+  cooldownDays: z.number().int().min(1).max(3650).nullable().optional(),
+});
 const importBody = guarded.extend({ text: z.string().min(1) });
 const submissionRef = z.object({ id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER), submissionRevision: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 const mergeBody = guarded.extend({ targetEntityId: entityIdSchema, entityIds: z.array(entityIdSchema).min(2).max(100), confirm: z.literal(true) })
@@ -140,7 +145,14 @@ export function createLibraryAdminApi(db: Database.Database, now: () => number) 
   router.put('/entities/:entityId', (request, response) => {
     const id = parse(entityIdSchema, request.params.entityId); const body = parse(writeEntity, request.body);
     if (body.entity.entityId && body.entity.entityId !== id) throw new LibraryAdminError(400, 'entity_id_mismatch');
-    response.json({ ok: true, ...mutatePublicLibrary(db, body.revision, now(), 'replace', parseAdminEntities({ entities: [{ ...body.entity, entityId: id }] }), id) });
+    response.json({
+      ok: true,
+      ...mutatePublicLibrary(db, body.revision, now(), 'replace', parseAdminEntities({ entities: [{ ...body.entity, entityId: id }] }), id, {
+        silenceRemoved: body.silenceRemoved ?? false,
+        clientDeleteRemoved: body.clientDeleteRemoved ?? false,
+        cooldownDays: body.cooldownDays,
+      }),
+    });
   });
   router.delete('/entities/:entityId', (request, response) => {
     const id = parse(entityIdSchema, request.params.entityId); const body = parse(deleteEntityBody, request.body);

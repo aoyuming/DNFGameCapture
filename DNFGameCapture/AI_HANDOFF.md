@@ -2,7 +2,7 @@
 
 > 本文档随每次重要 Git 提交同步更新，专门记录代码里看不出来或极易踩坑的环境约定、架构约束与近期改动，方便下一位 AI 快速接手，不走回头路。
 >
-> **最后更新**：2026-12-15（当前客户端版本：v6.1.2 / 分支 `codex/editable-seat-label-txt-prefix`）
+> **最后更新**：2026-12-16（当前客户端版本：v6.1.2 / 分支 `codex/editable-seat-label-txt-prefix`）
 
 ---
 
@@ -34,9 +34,9 @@
   - SQLite 数据：`/var/lib/dnf-cloud-match/cloud-match.sqlite`
   - systemd 服务：`dnf-cloud-match.service`
   - 公网 API 端口：`18880`（健康检查 `GET /health`）
-  - 管理后台端口：`18881`（健康检查 `GET /admin/health`，页面：`/admin/licenses`、`/admin/broadcasters`、`/admin/library`）
+  - 管理后台端口：`18881`（健康检查 `GET /admin/health`，页面：`/admin`、`/admin/licenses`、`/admin/broadcasters`、`/admin/library`、`/admin/voices`、`/admin/tts`）
 - **部署 3 个必须注意的坑**：
-  1. 打包前必须先在 `cloud-match-server` 下跑 `npm run build`（以及 `new Function(LICENSE_ADMIN_JS / BROADCASTER_ADMIN_JS / LIBRARY_ADMIN_JS)` 检查嵌入脚本语法）；
+  1. 打包前必须先在 `cloud-match-server` 下跑 `npm run build`（以及 `new Function(LICENSE_ADMIN_JS / BROADCASTER_ADMIN_JS / LIBRARY_ADMIN_JS / VOICE_ADMIN_JS)` 检查全部嵌入脚本语法）；
   2. 打 `.tar.gz` 时 **必须包含 `dist/`**，仅排除 `node_modules`、`*.sqlite*`、`data`、`.git`；
   3. 上传解压到 `/tmp/cloud-match-server` 后，**必须先执行 `sed -i 's/\r$//' deploy/*.sh`** 清除 Windows CRLF，再执行 `sudo bash ./deploy/install.sh`，最后检查 `systemctl is-active dnf-cloud-match.service` 与 `18880/health`、`18881/admin/health`。
 - **本地 Shell 环境**：Windows PowerShell 5.1，禁止使用 `&&` / `||` 连接符，改用 `;` 并检查 `$LASTEXITCODE`。
@@ -84,9 +84,9 @@
   - 混合投稿因冲突部分通过并执行 `deleteRequests` 后，必须把该条待审记录的 `delete_requests_json` 清空为 `'[]'`；单条驳回（`rejectAdminAddition`）与冲突合并（`resolveAdminConflictGroups`）不可在仍有 `deleteRequests` 时提前结单；
   - `web前端/main.js` 的全部 3 个游戏 ID 编辑/改名入口（铅笔改名 `cmd_identity_rename_id`、展开批量编辑保存 `.identity-id-save`、主面板 `updateAliasForPlayer`）在归一化后旧 ID ≠ 新 ID 时必须调用 `recordPendingGameIdDelete`（纯大小写修改不登记删除）；
   - `DNFGameCaptureDlg.cpp` 管理员直写时绕过本地内容去重器 `m_playerLibraryPushTracker.ShouldSkip`，交由服务端校验 `baseRevision` 与精确 diff（无变化返回 `changed: false`）。
-- **后台删除选手防复活**：
-  - `mutatePublicLibrary(..., 'delete')` 已允许删除承接过历史合并重定向的选手（自动清理悬空重定向并留存快照）；
-  - 后台删除弹窗默认勾选 `purgeClients: true`，会为被删选手的所有名称写入 `player_library_rejected_additions (kind='player', client_delete=1)`，客户端同步时通过 `deletedAdditions` 彻底清除残留，旧投稿也无法再顶回。
+- **后台删除选手 / 别名 / 游戏 ID 防复活**：
+  - `mutatePublicLibrary(..., 'delete')` 已允许删除承接过历史合并重定向的选手（自动清理悬空重定向并留存快照）；后台删除弹窗默认勾选 `purgeClients: true`，写入 `kind='player', client_delete=1` 规则；
+  - `PUT /admin/api/library/entities/:entityId`（`mutatePublicLibrary(..., 'replace')`）支持 `silenceRemoved`、`clientDeleteRemoved`、`cooldownDays` 参数；后台公共库编辑页保存时若检测到移除了别名或游戏 ID，会弹出 `#save-removed-dialog`（默认勾选静默 + 客户端清理 30 天），自动写入 `kind='alias'` 与 `kind='game_id'` 规则，并返回写入规则后的最新 `published.revision`；重新加回或回滚快照时 `revokeRestoredRejectionRules()` 会自动撤销对应规则。
 - **前端内存缓存同步**：
   - `web前端/main.js` 在收到新版本 `savedDB` 时必须同步清理内存 `playerDB`（删除已移除的键、更新已有键），避免删掉的别名/ID 在本次运行中残留于弹窗或自动补全。
 
@@ -100,11 +100,12 @@
 
 ## 3. UI 风格与用户偏好约定
 
-- **三大管理后台已全部统一视觉规范**（`license-admin-page.ts`、`broadcaster-admin-page.ts`、`library-admin-page.ts`）：
-  - 深蓝配色（`#0b0f17` 底、`#111723` 面板、`#3b82f6` 主蓝）、`100vh` 锁定视口内部垂直滚动、左右底部齐平、基础字号 `13.5px`（等效原先 90% 缩放观感）、顶部三页互切导航。
+- **四大管理后台与管理首页已全部统一视觉规范**（`admin-page.ts`、`license-admin-page.ts`、`broadcaster-admin-page.ts`、`library-admin-page.ts`、`voice-admin-page.ts`）：
+  - 深蓝配色（`#0b0f17` 底、`#111723` 面板、`#3b82f6` 主蓝）、`100vh` 锁定视口内部垂直滚动、左右底部齐平、基础字号 `13.5px`（等效原先 90% 缩放观感）、顶部四页互切导航（密钥 / 主播 / 公共库 / 声音）。
   - **用词偏好**：主播管理页用 **「实时同步 / ⚡ 实时同步关系」**，不要写成「实时拓扑」。
   - **密钥管理页**：支持持久化主播分组/合并（`licenses.broadcaster_group_id` / `broadcaster_group_name`）、`+ 添入卡密`、组重命名、组统一权限、拆出防反弹（写入 `solo-<id>`）；展开合并组后每行必须显示该卡原本绑定的主播名称与备注。**合并组默认全部收起**（用户明确要求，不要自动展开第一个多卡组；曾因「集合为空就自动展开」导致唯一展开组收起后被立刻重新展开）。
   - **共享库管理台**：已由三栏改为「📚 公共库管理（默认宽屏双栏 + 标签卡片编辑 + 可切批量文本模式）」与「📋 审核工作台」双 Tab 切换；批量导入、变更记录与回滚、共用游戏 ID 查看、静默/清理规则均收进顶部弹窗；变更记录中直写操作人用青蓝徽章高亮主播名 + 紫色徽章高亮备注 + 绿/黄胶囊展示 `#ID` 与掩码密钥。
+  - **声音管理台**（`/admin/voices` & `/admin/tts`）：统一为 4 宫格 KPI + 三 Tab 布局（`🎤 音色与固定台词` / `🎵 服务器音频库` / `⚡ 主播额度与预算`）；访问 `/admin/tts` 由 `admin.ts` 路由到 `buildVoiceAdminPage(token, 'tts')` 直接进入第 3 个 Tab（`tts-admin.ts` 仅保留 API 路由器 `createTtsAdminApi` 与旧导出兼容）；支持单实例播放/停止状态联动、28 句固定台词 5 分类与缺失筛选、拖拽上传 PCM WAV、深蓝 `<dialog>` 弹窗（音色配置、生成任务日志、音频改名、14 天花费/全局审计、单卡额度/加额/审计）。
 - **客户端密钥弹窗**：
   - `DNFGameCaptureDlg.cpp` 维护线程安全内存缓存 `DnfGetCachedLocalLicenseKey()`（写入/读取时更新，避免状态推送频繁读盘），通过本地 WebView `sync_state.authKey` 下发；
   - 点击右上角授权状态胶囊自动回填当前卡密但默认 `type="password"` 掩码隐藏（防直播误露），点右侧「显示/隐藏」才切明文（CSS 已隐藏 Edge 默认 `::-ms-reveal` 防重影）。
@@ -112,9 +113,13 @@
 
 ---
 
-## 4. 近期提交（2026-12-15 v6.1.2）核心变更与验证摘要
+## 4. 近期提交（2026-12-16）核心变更与验证摘要
 
-- **v6.1.2 同步与审核 6+2 项漏洞修复 + 客户端发版**：
+- **声音管理台重做 + 后台删别名/ID 静默清理（2026-12-16）**：
+  - 声音管理台：`voice-admin-page.ts` 全面重构为深蓝 `100vh` 三 Tab 工作台（整合 `/admin/tts` 主播额度与预算）；`admin-page.ts` 升级为深蓝四卡片管理首页；`admin.ts` 将 `/admin/tts` 接入新版页面；三大旧后台顶部补齐 `/admin/voices` 导航；
+  - 公共库删别名/游戏 ID 写入静默规则：`library-admin.ts`、`library-admin-data.ts`、`library-admin-page.ts` 支持保存修改时对被移除的别名/游戏 ID 弹窗勾选写入 `kind='alias'` / `kind='game_id'` 静默与客户端清理规则；
+  - 验证与部署：4 套管理页 JS `new Function` 语法检查全通过；4 组声音/TTS 端到端集成测试 + 4 项删别名/ID 静默规则专项测试全通过；已部署至 `47.109.149.111` 并验证 `18880/18881` 健康检查 `{"ok":true}`。
+- **v6.1.2 同步与审核 6+2 项漏洞修复 + 客户端发版（2026-12-15）**：
   - 服务端：`v2-api.ts`（待审投稿增量存储防复活）、`library-admin-page.ts`（`isAddition` 排除带删除申请投稿）、`library-rejection-rules.ts` & `library-admin-data.ts`（回滚/恢复自动撤销冲突清理规则、部分通过清空 `delete_requests_json`、单条驳回与冲突合并保留待审删除申请）；已部署至 `47.109.149.111` 并验证 `18880/18881` 健康检查通过；
   - 客户端：`web前端/main.js`（3 个游戏 ID 改名/编辑入口自动登记旧 ID 删除申请）、`DNFGameCaptureDlg.cpp`（管理员直写跳过本地内容签名误拦并提示 `changed: false`）；版本号升至 `6.1.2`（`FileVersion 6.1.2.0`、`WEB_LAYOUT_VERSION 20261215-6.1.2-1`），已打包 `x64\Release\update_v612.zip`；
   - 自动化验证：10/10 专项集成测试全通过（涵盖先删 A 后审 B、管理员直写删 X 后审 Y、纯别名增量与去重、`isAddition` 过滤、回滚/重加自动撤规则、前端 3 处改名删除登记、管理员重复发布 `changed: false`、部分通过清空 `delete_requests_json`、单条驳回保留删除申请）。

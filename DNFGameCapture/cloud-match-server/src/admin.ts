@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { doubaoSynthesize, VoiceStore } from './voices.js';
 import { TtsGenerator } from './tts-generate.js';
 import { createLibraryAdminApi as createVoiceLibraryAdminApi, VoiceLibrary } from './voice-library.js';
-import { buildTtsAdminPage, createTtsAdminApi, TTS_ADMIN_CSS, TTS_ADMIN_JS } from './tts-admin.js';
+import { createTtsAdminApi } from './tts-admin.js';
 import { createVoiceAdminApi } from './voice-routes.js';
 import { buildVoiceAdminPage, VOICE_ADMIN_CSS, VOICE_ADMIN_JS } from './voice-admin-page.js';
 import type Database from 'better-sqlite3';
@@ -197,8 +197,8 @@ export function createCloudMatchAdminApp(
     response.type('html').send(buildAdminPage(csrfToken));
   });
   for (const [path, buildPage, css, js] of [
-    ['/admin/voices', buildVoiceAdminPage, VOICE_ADMIN_CSS, VOICE_ADMIN_JS],
-    ['/admin/tts', buildTtsAdminPage, TTS_ADMIN_CSS, TTS_ADMIN_JS],
+    ['/admin/voices', (token: string) => buildVoiceAdminPage(token, 'voices'), VOICE_ADMIN_CSS, VOICE_ADMIN_JS],
+    ['/admin/tts', (token: string) => buildVoiceAdminPage(token, 'tts'), VOICE_ADMIN_CSS, VOICE_ADMIN_JS],
     ['/admin/licenses', buildLicenseAdminPage, LICENSE_ADMIN_CSS, LICENSE_ADMIN_JS],
     ['/admin/broadcasters', buildBroadcasterAdminPage, BROADCASTER_ADMIN_CSS, BROADCASTER_ADMIN_JS],
   ] as const) {

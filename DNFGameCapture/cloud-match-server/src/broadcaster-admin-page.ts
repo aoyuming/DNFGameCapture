@@ -21,6 +21,7 @@ export function buildBroadcasterAdminPage(csrfToken: string): string {
             <a class="bc-nav-link" href="/admin">管理首页</a>
             <a class="bc-nav-link" href="/admin/licenses">密钥管理</a>
             <a class="bc-nav-link" href="/admin/library">公共库管理</a>
+            <a class="bc-nav-link" href="/admin/voices">声音管理</a>
           </div>
           <p class="bc-sub">可视化实时同步流向 · 实况比分监控 · 授权密钥与封禁风控</p>
         </div>

@@ -21,6 +21,7 @@ export function buildLicenseAdminPage(csrfToken: string): string {
             <a class="lic-nav-link" href="/admin">管理首页</a>
             <a class="lic-nav-link" href="/admin/broadcasters">主播管理</a>
             <a class="lic-nav-link" href="/admin/library">公共库管理</a>
+            <a class="lic-nav-link" href="/admin/voices">声音管理</a>
           </div>
           <p class="lic-sub">同设备多卡自动聚合 · 支持合并主播与指定添入卡密 · 三档云端库权限</p>
         </div>

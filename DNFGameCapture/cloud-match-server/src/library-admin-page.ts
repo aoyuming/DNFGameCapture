@@ -22,6 +22,7 @@ export function buildLibraryAdminPage(csrfToken: string): string {
               <a href="/admin">管理首页</a>
               <a href="/admin/broadcasters">主播管理</a>
               <a href="/admin/licenses">密钥管理</a>
+              <a href="/admin/voices">声音管理</a>
             </nav>
           </div>
           <div class="brand-sub">公共选手库直管 · 标签化编辑游戏ID · 增量投稿与删除审核 · 版本快照回滚</div>
@@ -262,6 +263,40 @@ export function buildLibraryAdminPage(csrfToken: string): string {
     <div class="modal-foot">
       <button type="button" id="btn-delete-entity-cancel" class="ghost">取消</button>
       <button type="button" id="btn-delete-entity-confirm" class="danger">确认删除</button>
+    </div>
+  </dialog>
+
+  <!-- 保存修改时删除别名/游戏ID的静默规则确认弹窗 -->
+  <dialog id="save-removed-dialog" class="modal-dialog" aria-labelledby="save-removed-heading">
+    <div class="modal-head">
+      <h2 id="save-removed-heading">💾 确认保存并处理已删除项</h2>
+      <button type="button" id="btn-save-removed-x" class="ghost sm">✕</button>
+    </div>
+    <div class="modal-body">
+      <p id="save-removed-desc" class="reject-item-desc"></p>
+      <label class="reject-item-check">
+        <input type="checkbox" id="save-removed-silence" checked>
+        <span>同时加入静默规则，防止旧客户端投稿再次把这些别名/游戏ID顶回（推荐）</span>
+      </label>
+      <div id="save-removed-opts">
+        <label class="reject-item-check">
+          <input type="checkbox" id="save-removed-client-delete" checked>
+          <span>同时通知客户端自动清理本机残留（新版客户端同步后自动移除）</span>
+        </label>
+        <label class="field-block"><span>静默与清理时长（随时可在「静默 / 清理规则」撤销；重新加回时也会自动撤销）</span>
+          <select id="save-removed-cooldown">
+            <option value="7">7 天</option>
+            <option value="30" selected>30 天（推荐）</option>
+            <option value="90">90 天</option>
+            <option value="permanent">永久静默</option>
+          </select>
+        </label>
+      </div>
+      <p class="modal-hint">保存前会自动留存版本快照，随时可在「变更记录 / 回滚」一键恢复。</p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="btn-save-removed-cancel" class="ghost">取消</button>
+      <button type="button" id="btn-save-removed-confirm" class="primary">确认保存</button>
     </div>
   </dialog>
 
@@ -951,6 +986,7 @@ export const LIBRARY_ADMIN_JS = String.raw`
     $('btn-public-import').disabled = locked;
     $('btn-reject-item-confirm').disabled = busy;
     $('btn-delete-entity-confirm').disabled = busy;
+    $('btn-save-removed-confirm').disabled = busy;
   }
 
   const normalize = value => String(value || '').normalize('NFC').trim().toLocaleLowerCase();
@@ -1237,18 +1273,55 @@ export const LIBRARY_ADMIN_JS = String.raw`
     container.scrollTop = scroll;
   }
 
+  let pendingSaveRemoved = null;
+
+  async function commitWritePublic(payload, silenceOpts = null) {
+    const body = { revision: publicRevision, entity: payload };
+    if (publicId && silenceOpts) {
+      body.silenceRemoved = !!silenceOpts.silenceRemoved;
+      body.clientDeleteRemoved = !!silenceOpts.clientDeleteRemoved;
+      body.cooldownDays = silenceOpts.cooldownDays;
+    }
+    const result = await api(publicId ? '/entities/' + encodeURIComponent(publicId) : '/entities',
+      body, publicId ? 'PUT' : 'POST');
+    publicCreating = false;
+    publicId = result.entity.entityId;
+    publicDirty = false;
+    await refresh();
+    const ruleTip = result.purgedRuleCount
+      ? '（已写入 ' + result.purgedRuleCount + ' 条静默' + (silenceOpts?.clientDeleteRemoved ? '与客户端清理' : '') + '规则）'
+      : '';
+    message('公共库已保存（版本 v' + state.revision + '）' + ruleTip + '。');
+  }
+
   async function writePublic() {
     const names = dedupeList(publicDraftNames);
     const gameIds = dedupeList(publicDraftGameIds);
     if (!names.length) throw new Error('请至少填写一个选手名称。');
     const payload = { ...(publicId ? { entityId: publicId } : {}), names, gameIds };
-    const result = await api(publicId ? '/entities/' + encodeURIComponent(publicId) : '/entities',
-      { revision: publicRevision, entity: payload }, publicId ? 'PUT' : 'POST');
-    publicCreating = false;
-    publicId = result.entity.entityId;
-    publicDirty = false;
-    await refresh();
-    message('公共库已保存（版本 v' + state.revision + '）。');
+    if (publicId) {
+      const original = state.entities.find(entity => entity.entityId === publicId);
+      if (original) {
+        const nextNameSet = new Set(names.map(normalize));
+        const nextGidSet = new Set(gameIds.map(normalize));
+        const removedNames = original.names.filter(n => !nextNameSet.has(normalize(n)));
+        const removedGameIds = original.gameIds.filter(g => !nextGidSet.has(normalize(g)));
+        if (removedNames.length || removedGameIds.length) {
+          pendingSaveRemoved = { payload, removedNames, removedGameIds };
+          const parts = [];
+          if (removedNames.length) parts.push('移除别名（' + removedNames.length + '）：' + removedNames.join('、'));
+          if (removedGameIds.length) parts.push('移除游戏ID（' + removedGameIds.length + '）：' + removedGameIds.slice(0, 8).join('、') + (removedGameIds.length > 8 ? ' 等' : ''));
+          $('save-removed-desc').textContent = '选手「' + names[0] + '」本次将' + parts.join('；') + '。';
+          $('save-removed-silence').checked = true;
+          $('save-removed-client-delete').checked = true;
+          $('save-removed-cooldown').value = '30';
+          $('save-removed-opts').hidden = false;
+          $('save-removed-dialog').showModal();
+          return;
+        }
+      }
+    }
+    await commitWritePublic(payload);
   }
 
   function visiblePending() {
@@ -2100,7 +2173,26 @@ export const LIBRARY_ADMIN_JS = String.raw`
       : '。'));
   });
 
-  for (const dlgId of ['import-dialog', 'ops-dialog', 'merge-dialog', 'conflict-batch-dialog', 'reject-item-dialog', 'delete-entity-dialog']) {
+  $('save-removed-silence').onchange = () => {
+    $('save-removed-opts').hidden = !$('save-removed-silence').checked;
+  };
+  $('btn-save-removed-cancel').onclick = $('btn-save-removed-x').onclick = () => {
+    pendingSaveRemoved = null;
+    $('save-removed-dialog').close();
+  };
+  $('btn-save-removed-confirm').onclick = () => run(async () => {
+    if (!pendingSaveRemoved) return;
+    const { payload } = pendingSaveRemoved;
+    const silenceRemoved = $('save-removed-silence').checked;
+    const clientDeleteRemoved = silenceRemoved && $('save-removed-client-delete').checked;
+    const cdRaw = $('save-removed-cooldown').value;
+    const cooldownDays = cdRaw === 'permanent' ? null : Number(cdRaw);
+    $('save-removed-dialog').close();
+    pendingSaveRemoved = null;
+    await commitWritePublic(payload, { silenceRemoved, clientDeleteRemoved, cooldownDays });
+  });
+
+  for (const dlgId of ['import-dialog', 'ops-dialog', 'merge-dialog', 'conflict-batch-dialog', 'reject-item-dialog', 'delete-entity-dialog', 'save-removed-dialog']) {
     $(dlgId).addEventListener('cancel', event => { if (busy) event.preventDefault(); });
     $(dlgId).addEventListener('close', autoRefresh);
   }
