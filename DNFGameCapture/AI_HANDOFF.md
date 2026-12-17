@@ -2,7 +2,7 @@
 
 > 本文档随每次重要 Git 提交同步更新，专门记录代码里看不出来或极易踩坑的环境约定、架构约束与近期改动，方便下一位 AI 快速接手，不走回头路。
 >
-> **最后更新**：2026-12-16（当前客户端版本：v6.1.2 / 分支 `codex/editable-seat-label-txt-prefix`）
+> **最后更新**：2026-12-17（当前客户端版本：v6.1.2 / 分支 `codex/editable-seat-label-txt-prefix`）
 
 ---
 
@@ -96,16 +96,24 @@
   - **实时同步**：服务端 `sync:realtime:start` 成功建立关系且源端有快照时直接写入（`syncType: 'realtime'`）。历史版本漏了这条，导致后台「24小时记录」只有同步一次才会出现记录。
 - 主播管理页 `/admin/broadcasters` 每 3 秒轮询 `/admin/api/broadcasters/state`，`history` 字段同时展示「实时同步」与「一次性拉取」；`recordSuccessfulSync` 自动只保留 24 小时内记录。
 
+### 2.5 卡密独立名称（同电脑多卡不联动，2026-12-17）
+- 每张卡密自己的名称保存于 `licenses.card_name`；后台 `/admin/licenses` 卡密行标题改读该字段（缺失时依次回退 `label`、`未命名卡密 #id`），备注与绑定设备仍在副行，合并组头仍显示组名/设备主播名。不要再把设备级 `memberships.broadcaster_name` 或 `broadcaster_license_links.broadcaster_name` 接回卡密行标题，否则同一电脑上的多张卡又会一起变名。
+- 客户端点「修改主播名称」（socket `broadcaster:rename`）成功后，`socket.ts` 通过握手 `licenseDeviceId` + `auth_sessions` 最新活跃会话定位这台电脑当前激活的卡密，只更新该卡密的 `card_name`；兼容切换卡密后旧 socket 未重连的情况。设备级主播名与归属 link 仍按原逻辑更新（云端大厅/归属使用），与卡密独立名称分开管理。
+- `db.ts` 首次新增 `card_name` 列时一次性回填现有卡密：优先该设备最新 `broadcaster_license_links` 的主播名，其次 `label`；**不要每次启动重跑回填或覆盖已保存的名称**。新建卡密初始 `card_name=''`（展示备注），由客户端改名写入。
+- 现有内嵌 `LICENSE_ADMIN_JS` 的卡密行标题/搜索使用 `cardName`；平铺视图标题为「组名 · 卡密名」。组「重命名」只改 `broadcaster_group_name`，不改单卡 `card_name`。
+
 ---
 
 ## 3. UI 风格与用户偏好约定
 
-- **四大管理后台与管理首页已全部统一视觉规范**（`admin-page.ts`、`license-admin-page.ts`、`broadcaster-admin-page.ts`、`library-admin-page.ts`、`voice-admin-page.ts`）：
-  - 深蓝配色（`#0b0f17` 底、`#111723` 面板、`#3b82f6` 主蓝）、`100vh` 锁定视口内部垂直滚动、左右底部齐平、基础字号 `13.5px`（等效原先 90% 缩放观感）、顶部四页互切导航（密钥 / 主播 / 公共库 / 声音）。
+- **四大管理后台与管理首页已统一为 D2 墨蓝经典风格**（`admin-page.ts`、`license-admin-page.ts`、`broadcaster-admin-page.ts`、`library-admin-page.ts`、`voice-admin-page.ts`；共享外壳/样式在 `admin-d2-theme.ts`）：
+  - 深蓝侧栏 `#001529`（`renderAdminD2Sidebar(active)` 提供静态导航）+ 白色顶栏/面包屑 + 浅灰内容区 `#f0f2f5` + 白卡片 + 主蓝 `#1677ff`；保留各页 `100vh` 与内部滚动、基础字号 `13.5px`。
+  - `D2_ADMIN_CSS` 由 `admin.ts` 追加到每个页面 CSS 之后（含 `/admin/tts`）；**纯改 UI 外观时不得改动各页内嵌 `*_ADMIN_JS` 业务逻辑和现有业务元素 ID**（功能类修复按对应业务规则执行）；旧深色顶栏/顶部导航已替换为共享侧栏。
   - **用词偏好**：主播管理页用 **「实时同步 / ⚡ 实时同步关系」**，不要写成「实时拓扑」。
-  - **密钥管理页**：支持持久化主播分组/合并（`licenses.broadcaster_group_id` / `broadcaster_group_name`）、`+ 添入卡密`、组重命名、组统一权限、拆出防反弹（写入 `solo-<id>`）；展开合并组后每行必须显示该卡原本绑定的主播名称与备注。**合并组默认全部收起**（用户明确要求，不要自动展开第一个多卡组；曾因「集合为空就自动展开」导致唯一展开组收起后被立刻重新展开）。
+  - **重点信息强调色（2026-12-17）**：实体名称（主播/卡密/选手/音色/授权表名称）统一深蓝 `#0958d9`（当前选中/激活 `#003eb3`）加粗；客户端与公共库版本统一紫 `#531dab`（版本标签 `#f9f0ff` 底 + `#d3adf7` 边）；页面/区块标题深墨蓝 `#0b2e59`；未带语义色的关键 KPI 数字 `#0958d9`；首页入口标题沿用金/蓝/绿/紫模块色；主播长名单离线名用灰蓝、游戏选手名按红/蓝队着色。规则集中在 `admin-d2-theme.ts` 的 `D2_ADMIN_CSS`「D2 重点信息层级」，不要整体修改 `--text`/`--muted`，避免破坏已有语义色与对比度。
+  - **密钥管理页**：支持持久化主播分组/合并（`licenses.broadcaster_group_id` / `broadcaster_group_name`）、`+ 添入卡密`、组重命名、组统一权限、拆出防反弹（写入 `solo-<id>`）；展开合并组后每行显示该卡自己的独立名称（`card_name`；现有卡迁移时以原本绑定的设备主播名做首次快照，之后由客户端单独改名，不随同电脑其他卡联动）、备注与绑定设备。组重命名只改组名，不改卡名。**合并组默认全部收起**（用户明确要求，不要自动展开第一个多卡组；曾因「集合为空就自动展开」导致唯一展开组收起后被立刻重新展开）。
   - **共享库管理台**：已由三栏改为「📚 公共库管理（默认宽屏双栏 + 标签卡片编辑 + 可切批量文本模式）」与「📋 审核工作台」双 Tab 切换；批量导入、变更记录与回滚、共用游戏 ID 查看、静默/清理规则均收进顶部弹窗；变更记录中直写操作人用青蓝徽章高亮主播名 + 紫色徽章高亮备注 + 绿/黄胶囊展示 `#ID` 与掩码密钥。
-  - **声音管理台**（`/admin/voices` & `/admin/tts`）：统一为 4 宫格 KPI + 三 Tab 布局（`🎤 音色与固定台词` / `🎵 服务器音频库` / `⚡ 主播额度与预算`）；访问 `/admin/tts` 由 `admin.ts` 路由到 `buildVoiceAdminPage(token, 'tts')` 直接进入第 3 个 Tab（`tts-admin.ts` 仅保留 API 路由器 `createTtsAdminApi` 与旧导出兼容）；支持单实例播放/停止状态联动、28 句固定台词 5 分类与缺失筛选、拖拽上传 PCM WAV、深蓝 `<dialog>` 弹窗（音色配置、生成任务日志、音频改名、14 天花费/全局审计、单卡额度/加额/审计）。
+  - **声音管理台**（`/admin/voices` & `/admin/tts`）：统一为 4 宫格 KPI + 三 Tab 布局（`🎤 音色与固定台词` / `🎵 服务器音频库` / `⚡ 主播额度与预算`）；访问 `/admin/tts` 由 `admin.ts` 路由到 `buildVoiceAdminPage(token, 'tts')` 直接进入第 3 个 Tab（`tts-admin.ts` 仅保留 API 路由器 `createTtsAdminApi` 与旧导出兼容）；支持单实例播放/停止状态联动、28 句固定台词 5 分类与缺失筛选、拖拽上传 PCM WAV、D2 风格 `<dialog>` 弹窗（音色配置、生成任务日志、音频改名、14 天花费/全局审计、单卡额度/加额/审计）。
 - **客户端密钥弹窗**：
   - `DNFGameCaptureDlg.cpp` 维护线程安全内存缓存 `DnfGetCachedLocalLicenseKey()`（写入/读取时更新，避免状态推送频繁读盘），通过本地 WebView `sync_state.authKey` 下发；
   - 点击右上角授权状态胶囊自动回填当前卡密但默认 `type="password"` 掩码隐藏（防直播误露），点右侧「显示/隐藏」才切明文（CSS 已隐藏 Edge 默认 `::-ms-reveal` 防重影）。
@@ -113,10 +121,27 @@
 
 ---
 
-## 4. 近期提交（2026-12-16）核心变更与验证摘要
+## 4. 近期提交核心变更与验证摘要
+
+- **管理后台重点信息强调色（2026-12-17，仅 UI）**：
+  - 在 `admin-d2-theme.ts` 的 `D2_ADMIN_CSS` 新增「D2 重点信息层级」：实体名称/表格标题/选中态用深蓝 `#0958d9`（激活 `#003eb3`），版本标签用紫 `#531dab`（`#f9f0ff` 底、`#d3adf7` 边），页面/区块标题用深墨蓝 `#0b2e59`，无语义色的关键 KPI 数字用 `#0958d9`，首页四入口标题跟随金/蓝/绿/紫模块色；覆盖主播管理、密钥管理、公共库、声音、首页与 TTS 页。
+  - 公共库顶栏状态里的版本拆为 `<span class="sync-version">版本 vXXX</span>` + 同步时间（`library-admin-page.ts` 仅在展示层用 `replaceChildren`，不改业务逻辑/元素 ID；其余内嵌 JS 未动）。
+  - 本地用生产库快照 + 无头 Edge 核对：主播名/版本、密钥组名/卡密名、公共库选手名/版本、音色与 TTS 名称、首页入口标题的计算颜色均按规范生效，六页加载无 JS 异常；`npm run build` 与 4 套内嵌 JS `new Function` 检查通过。
+  - 已部署到 `47.109.149.111`（备份：`/var/backups/dnf-cloud-match/upgrade-20261217T091346Z-YjLA2M`）；`18880/18881` 健康检查通过，线上关键 CSS/JS 资源均含对应强调规则。
+
+- **卡密独立名称修复（2026-12-17，功能修复）**：
+  - 根因：密钥管理页卡密行标题原本读取设备级主播名（`listLicenseDevices` 的 `broadcasterName`），同一电脑上的多张卡密共用同一设备广播身份，客户端改主播名后后台所有卡一起变；且原本没有按卡密保存名称。
+  - 改动：`db.ts` 增加 `licenses.card_name` 并在首次升级时按旧显示名回填（2026-12-17 生产迁移 23/23 张卡密全部回填成功，`#1/#2/#3` 冻结为迁移前的 `老王-测试2`）；`license-store.ts` 新增 `getActiveLicenseIdForDevice` / `setLicenseCardName`；`socket.ts` 在 `broadcaster:rename` 成功后只更新当前激活卡密；`license-admin-page.ts` 卡密行标题改用 `cardName`，搜索支持卡名，平铺视图显示「组名 · 卡密名」。设备级主播名/归属逻辑保持不变。
+  - 验证：socket 集成测试覆盖同电脑切卡后旧 socket 改名只更新新卡，以及重连后改名仍只更新当前卡；无头 Edge 用生产库快照实测卡密 #3 改独立名称后仅 #3 变化，`#1/#2` 保持原名，备注、搜索、平铺视图、无 JS 异常全部通过。
+  - 已部署到 `47.109.149.111`（备份：`/var/backups/dnf-cloud-match/upgrade-20261217T081922Z-2P70nl`）；`18880/18881` 健康检查通过，`/admin` 与 `/admin/licenses` 相关资源返回 200，线上卡密行已使用新 JS。客户端切卡时本地主播名自动回填未改（可选，见待办）。
+
+- **D2 墨蓝经典后台改版（2026-12-17，仅 UI 层）**：
+  - 新增 `cloud-match-server/src/admin-d2-theme.ts`（`AdminD2Page`、`renderAdminD2Sidebar()`、`D2_ADMIN_CSS`）；管理首页、密钥、主播、公共库、声音与 TTS 页面统一为深蓝侧栏 + 面包屑顶栏 + 浅灰内容区 + 白卡片；`admin.ts` 在各页 CSS 之后追加共享样式。
+  - 各页仅替换静态顶栏/外壳并映射配色；D2 改版当时未改动任何 `*_ADMIN_JS`（逐字节比对通过；后续卡密独立名称/重点色修复另见对应条目），原有静态业务元素 ID 全部保留；本地用生产库快照 + 无头 Edge/CDP 回归：页面加载、密钥组展开/收起、生成卡密弹窗、主播 24h 记录切换与维护弹窗、公共库审核工作台/变更记录弹窗、声音三个 Tab 与任务弹窗、首页入口链接全部通过，未捕获 JS 异常。
+  - 已部署到 `47.109.149.111`；`/admin`、`/admin/licenses`、`/admin/broadcasters`、`/admin/library`、`/admin/voices`、`/admin/tts` 全部返回 200 且包含 `.d2-layout`，`18880/18881` 健康检查通过。
 
 - **声音管理台重做 + 后台删别名/ID 静默清理（2026-12-16）**：
-  - 声音管理台：`voice-admin-page.ts` 全面重构为深蓝 `100vh` 三 Tab 工作台（整合 `/admin/tts` 主播额度与预算）；`admin-page.ts` 升级为深蓝四卡片管理首页；`admin.ts` 将 `/admin/tts` 接入新版页面；三大旧后台顶部补齐 `/admin/voices` 导航；
+  - 声音管理台：`voice-admin-page.ts` 全面重构为 `100vh` 三 Tab 工作台（整合 `/admin/tts` 主播额度与预算；2026-12-17 起外观为 D2 浅色侧栏风格）；`admin-page.ts` 升级为四卡片管理首页；`admin.ts` 将 `/admin/tts` 接入新版页面；三大旧后台顶部补齐 `/admin/voices` 导航；
   - 公共库删别名/游戏 ID 写入静默规则：`library-admin.ts`、`library-admin-data.ts`、`library-admin-page.ts` 支持保存修改时对被移除的别名/游戏 ID 弹窗勾选写入 `kind='alias'` / `kind='game_id'` 静默与客户端清理规则；
   - 验证与部署：4 套管理页 JS `new Function` 语法检查全通过；4 组声音/TTS 端到端集成测试 + 4 项删别名/ID 静默规则专项测试全通过；已部署至 `47.109.149.111` 并验证 `18880/18881` 健康检查 `{"ok":true}`。
 - **v6.1.2 同步与审核 6+2 项漏洞修复 + 客户端发版（2026-12-15）**：
@@ -124,9 +149,11 @@
   - 客户端：`web前端/main.js`（3 个游戏 ID 改名/编辑入口自动登记旧 ID 删除申请）、`DNFGameCaptureDlg.cpp`（管理员直写跳过本地内容签名误拦并提示 `changed: false`）；版本号升至 `6.1.2`（`FileVersion 6.1.2.0`、`WEB_LAYOUT_VERSION 20261215-6.1.2-1`），已打包 `x64\Release\update_v612.zip`；
   - 自动化验证：10/10 专项集成测试全通过（涵盖先删 A 后审 B、管理员直写删 X 后审 Y、纯别名增量与去重、`isAddition` 过滤、回滚/重加自动撤规则、前端 3 处改名删除登记、管理员重复发布 `changed: false`、部分通过清空 `delete_requests_json`、单条驳回保留删除申请）。
 - **SQLite 自动迁移列**（`cloud-match-server/src/db.ts`）：
-  - `licenses`：`broadcaster_group_id TEXT`, `broadcaster_group_name TEXT`
+  - `licenses`：`card_name TEXT NOT NULL DEFAULT ''`（首次新增时回填一次）、`broadcaster_group_id TEXT`、`broadcaster_group_name TEXT`
   - `player_library_snapshots`：`diff_json TEXT NOT NULL DEFAULT '{}'`
 - **前期基线验证**：管理后台三页重构、三方合并同步、四角色并发冲突与实时同步历史记录（27/27 + 实时同步 socket 集成测试均已通过）。
 - **遗留可选待办**（用户尚未要求，按需提出即可）：
   - 后台 `/admin/library` 选手别名标签上可增加一键「✂️ 拆出为独立选手」按钮；
   - 如需给分组管理接口补 `revision` / `requestId` 幂等锁，或将 `sync_state.authKey` 改为按需拉取，可后续排期。
+  - 客户端切换卡密后自动回填/显示该卡已保存的 `card_name`（当前后台已按卡保存，客户端本地仍是单个主播名；如需要可在 v2 auth 响应带出该字段并在切卡/启动流程应用）。
+  - 后台密钥页给单张卡密直接改名（目前由客户端「修改主播名称」写入 `card_name`；组「重命名」只改主播组名）。

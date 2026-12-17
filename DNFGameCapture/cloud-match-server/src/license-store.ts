@@ -28,7 +28,7 @@ function boundedTime(value: number): number {
   return value;
 }
 export interface ManagedLicense extends LicenseRecord {
-  label: string; createdAt: number; updatedAt: number; revision: number;
+  label: string; cardName: string; createdAt: number; updatedAt: number; revision: number;
   activationMode: 'fixed' | 'first_use'; durationSeconds: number | null; activatedAt: number | null; hasKey: boolean;
   libraryAdmin: boolean;
   librarySubmitReview: boolean;
@@ -41,7 +41,7 @@ type StoredLicenseRow = Omit<ManagedLicense, 'hasKey' | 'libraryAdmin' | 'librar
   librarySubmitReview: number;
 };
 type StoredLicense = Omit<ManagedLicense, 'hasKey'> & { keyCiphertext: string | null };
-const columns = `id,key_hash AS keyHash,label,expires_at AS expiresAt,disabled_at AS disabledAt,
+const columns = `id,key_hash AS keyHash,label,card_name AS cardName,expires_at AS expiresAt,disabled_at AS disabledAt,
   bound_device_id AS boundDeviceId,created_at AS createdAt,updated_at AS updatedAt,revision,
   player_name_policy AS playerNamePolicy,library_admin AS libraryAdmin,library_submit_review AS librarySubmitReview,
   broadcaster_group_id AS broadcasterGroupId,broadcaster_group_name AS broadcasterGroupName,
@@ -61,6 +61,28 @@ function publicLicense(row: StoredLicense) {
 export function getManagedLicense(db: Database.Database, id: number) { return publicLicense(storedLicense(db, id)); }
 export function listLicenses(db: Database.Database) {
   return (db.prepare(`SELECT ${columns} FROM licenses ORDER BY id DESC`).all() as StoredLicenseRow[]).map(row => publicLicense(hydrateLicense(row)));
+}
+export function getActiveLicenseIdForDevice(db: Database.Database, deviceId: string, nowSec: number): number | null {
+  if (!deviceId) return null;
+  const row = db.prepare(`
+    SELECT session.license_id AS licenseId
+    FROM auth_sessions AS session
+    JOIN licenses AS license ON license.id = session.license_id
+    WHERE session.device_id = ?
+      AND session.expires_at > ?
+      AND license.bound_device_id = session.device_id
+      AND license.disabled_at IS NULL
+      AND (license.expires_at IS NULL OR license.expires_at > ?)
+    ORDER BY session.last_seen_at DESC, session.rowid DESC
+    LIMIT 1
+  `).get(deviceId, nowSec, nowSec) as { licenseId: number } | undefined;
+  return row?.licenseId ?? null;
+}
+export function setLicenseCardName(db: Database.Database, id: number, name: string, nowSec: number): void {
+  const normalized = name.trim();
+  if (!normalized) return;
+  db.prepare('UPDATE licenses SET card_name=?,updated_at=? WHERE id=? AND card_name<>?')
+    .run(normalized, nowSec, id, normalized);
 }
 function audit(db: Database.Database, id: number, action: string, now: number, details: object) {
   db.prepare('INSERT INTO license_audit(license_id,action,created_at,details_json) VALUES(?,?,?,?)').run(id, action, now, JSON.stringify(details));

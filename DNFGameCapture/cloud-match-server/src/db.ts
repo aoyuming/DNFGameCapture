@@ -66,6 +66,7 @@ function initializeSchema(db: Database.Database): void {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         key_hash TEXT NOT NULL UNIQUE,
         label TEXT NOT NULL DEFAULT '',
+        card_name TEXT NOT NULL DEFAULT '',
         expires_at INTEGER,
         disabled_at INTEGER,
         bound_device_id TEXT,
@@ -315,6 +316,7 @@ function initializeSchema(db: Database.Database): void {
     }
 
     const licenseColumns = db.pragma('table_info(licenses)') as Array<{ name: string }>;
+    const hadCardName = licenseColumns.some(column => column.name === 'card_name');
     for (const [name, definition] of [
       ['activation_mode', "TEXT NOT NULL DEFAULT 'fixed' CHECK(activation_mode IN ('fixed','first_use'))"],
       ['player_name_policy', "TEXT NOT NULL DEFAULT 'remove_power_prefixes' CHECK(player_name_policy IN ('none','remove_power_prefixes','merge_power_prefixes'))"],
@@ -324,8 +326,33 @@ function initializeSchema(db: Database.Database): void {
       ['broadcaster_group_name', 'TEXT'],
       ['duration_seconds', 'INTEGER CHECK(duration_seconds IS NULL OR duration_seconds>0)'],
       ['activated_at', 'INTEGER'], ['key_ciphertext', 'TEXT'], ['revision', 'INTEGER NOT NULL DEFAULT 0'],
+      ['card_name', "TEXT NOT NULL DEFAULT ''"],
     ]) {
       if (!licenseColumns.some(column => column.name === name)) db.exec(`ALTER TABLE licenses ADD COLUMN ${name} ${definition}`);
+    }
+    if (!hadCardName) {
+      // Each license owns its displayed name now. Preserve the names existing
+      // cards showed before this column existed, so later device/broadcaster
+      // renames cannot change sibling cards on the same computer.
+      const hasLinks = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='broadcaster_license_links'").get();
+      if (hasLinks) {
+        db.exec(`
+          UPDATE licenses
+          SET card_name = COALESCE(
+            NULLIF((
+              SELECT link.broadcaster_name FROM broadcaster_license_links AS link
+              WHERE link.license_device_id = licenses.bound_device_id
+              ORDER BY link.source='manual' DESC, link.updated_at DESC, link.rowid DESC
+              LIMIT 1
+            ), ''),
+            label,
+            ''
+          )
+          WHERE card_name = ''
+        `);
+      } else {
+        db.exec("UPDATE licenses SET card_name = label WHERE card_name = ''");
+      }
     }
     db.exec(`
       CREATE TABLE IF NOT EXISTS license_audit (

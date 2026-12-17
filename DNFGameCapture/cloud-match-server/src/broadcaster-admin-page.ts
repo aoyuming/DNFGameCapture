@@ -1,4 +1,5 @@
 import { escapeAdminAttribute } from './admin-page.js';
+import { renderAdminD2Sidebar } from './admin-d2-theme.js';
 
 export function buildBroadcasterAdminPage(csrfToken: string): string {
   return `<!doctype html>
@@ -10,31 +11,23 @@ export function buildBroadcasterAdminPage(csrfToken: string): string {
   <title>DNF 主播管理</title>
   <link rel="stylesheet" href="/admin/broadcasters/style.css">
 </head>
-<body class="bc-body">
-  <div class="bc-shell">
-    <header class="bc-topbar">
-      <div class="bc-brand">
-        <div class="bc-logo">📡</div>
-        <div class="bc-brand-copy">
-          <div class="bc-title-row">
-            <h1>DNF 主播管理</h1>
-            <a class="bc-nav-link" href="/admin">管理首页</a>
-            <a class="bc-nav-link" href="/admin/licenses">密钥管理</a>
-            <a class="bc-nav-link" href="/admin/library">公共库管理</a>
-            <a class="bc-nav-link" href="/admin/voices">声音管理</a>
+<body class="bc-body d2-admin">
+  <div class="d2-layout">
+    ${renderAdminD2Sidebar('broadcasters')}
+    <div class="d2-main">
+      <header class="d2-topbar">
+        <span class="d2-crumbs">管理后台 / <b>主播管理</b></span>
+        <div class="bc-top-actions">
+          <div class="bc-live-pill">
+            <i class="live-dot"></i>
+            <span id="refresh-status" role="status">正在读取</span>
           </div>
-          <p class="bc-sub">可视化实时同步流向 · 实况比分监控 · 授权密钥与封禁风控</p>
+          <button id="btn-open-maint" type="button" class="btn-ghost">🧹 维护清理</button>
+          <button id="refresh-broadcasters" type="button" class="btn-primary">🔄 刷新</button>
         </div>
-      </div>
-      <div class="bc-top-actions">
-        <div class="bc-live-pill">
-          <i class="live-dot"></i>
-          <span id="refresh-status" role="status">正在读取</span>
-        </div>
-        <button id="btn-open-maint" type="button" class="btn-ghost">🧹 维护清理</button>
-        <button id="refresh-broadcasters" type="button" class="btn-primary">🔄 刷新</button>
-      </div>
-    </header>
+      </header>
+      <div class="bc-shell">
+        <div class="d2-page-head"><div><h2>主播管理</h2><p>可视化实时同步流向 · 实况比分监控 · 授权密钥与封禁风控</p></div></div>
 
     <section class="bc-kpi-grid" id="kpi-grid"></section>
 
@@ -142,6 +135,8 @@ export function buildBroadcasterAdminPage(csrfToken: string): string {
         </div>
       </section>
     </main>
+      </div>
+    </div>
   </div>
 
   <!-- 弹窗：封号与解封 -->
@@ -219,20 +214,20 @@ export function buildBroadcasterAdminPage(csrfToken: string): string {
 
 export const BROADCASTER_ADMIN_CSS = String.raw`
 :root {
-  color-scheme: dark;
-  --bg: #0b0f17;
-  --card: #121824;
-  --surface: #171f2e;
-  --surface-hover: #1e283b;
-  --line: #263147;
-  --line-strong: #364666;
-  --text: #e6edf7;
-  --muted: #8b9bb4;
-  --primary: #4da3ff;
-  --primary-fg: #071220;
-  --success: #34d399;
-  --warn: #fbbf24;
-  --danger: #f87171;
+  color-scheme: light;
+  --bg: #f0f2f5;
+  --card: #ffffff;
+  --surface: #fafafa;
+  --surface-hover: #f0f2f5;
+  --line: #f0f0f0;
+  --line-strong: #d9d9d9;
+  --text: #262626;
+  --muted: #8c8c8c;
+  --primary: #1677ff;
+  --primary-fg: #ffffff;
+  --success: #389e0d;
+  --warn: #d48806;
+  --danger: #cf1322;
 }
 * { box-sizing: border-box; }
 html, body {
@@ -516,7 +511,7 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 .team-card.red .team-head span:first-child { color: var(--danger); }
 .team-card.blue .team-head span:first-child { color: var(--primary); }
 .player-item {
-  flex: 1 1 auto; padding: 9px 12px; border-bottom: 1px solid rgba(255,255,255,0.06);
+    flex: 1 1 auto; padding: 9px 12px; border-bottom: 1px solid rgba(0,0,0,0.06);
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
 .player-item:last-child { border-bottom: 0; }
@@ -557,7 +552,7 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   border-radius: 16px; background: var(--card); color: var(--text);
   box-shadow: 0 24px 60px rgba(0,0,0,0.6);
 }
-.bc-dialog::backdrop { background: rgba(5,8,14,0.68); backdrop-filter: blur(4px); }
+    .bc-dialog::backdrop { background: rgba(0,0,0,0.45); backdrop-filter: blur(4px); }
 .bc-dialog-form { display: flex; flex-direction: column; gap: 14px; padding: 18px 20px; }
 .bc-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .bc-dialog-head h2 { margin: 0; font-size: 16px; }

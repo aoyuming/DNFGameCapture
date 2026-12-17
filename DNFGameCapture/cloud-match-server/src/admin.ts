@@ -33,6 +33,7 @@ import {
   ADMIN_PAGE_JS,
   buildAdminPage,
 } from './admin-page.js';
+import { D2_ADMIN_CSS } from './admin-d2-theme.js';
 import { buildBroadcasterAdminPage, BROADCASTER_ADMIN_CSS, BROADCASTER_ADMIN_JS } from './broadcaster-admin-page.js';
 import { buildLicenseAdminPage, LICENSE_ADMIN_CSS, LICENSE_ADMIN_JS } from './license-admin-page.js';
 import { createLicenseAdminApi } from './license-admin.js';
@@ -185,7 +186,7 @@ export function createCloudMatchAdminApp(
     response.type('html').send(buildLibraryAdminPage(csrfToken));
   });
   app.get('/admin/library/style.css', (_request, response) => {
-    response.type('css').send(LIBRARY_ADMIN_CSS);
+    response.type('css').send(LIBRARY_ADMIN_CSS + D2_ADMIN_CSS);
   });
   app.get('/admin/library/app.js', (_request, response) => {
     response.type('application/javascript').send(LIBRARY_ADMIN_JS);
@@ -203,11 +204,11 @@ export function createCloudMatchAdminApp(
     ['/admin/broadcasters', buildBroadcasterAdminPage, BROADCASTER_ADMIN_CSS, BROADCASTER_ADMIN_JS],
   ] as const) {
     app.get(path, (_request, response) => response.type('html').send(buildPage(csrfToken)));
-    app.get(path + '/style.css', (_request, response) => response.type('css').send(css));
+    app.get(path + '/style.css', (_request, response) => response.type('css').send(css + D2_ADMIN_CSS));
     app.get(path + '/app.js', (_request, response) => response.type('application/javascript').send(js));
   }
   app.get('/admin/style.css', (_request, response) => {
-    response.type('css').send(ADMIN_PAGE_CSS);
+    response.type('css').send(ADMIN_PAGE_CSS + D2_ADMIN_CSS);
   });
   app.get('/admin/app.js', (_request, response) => {
     response.setHeader('Content-Type', 'application/javascript; charset=utf-8');

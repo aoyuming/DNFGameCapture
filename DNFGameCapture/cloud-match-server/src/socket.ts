@@ -7,6 +7,7 @@ import { getActiveClientBan } from './client-ban.js';
 import { compareRoomSnapshots, type RoomComparison } from './comparison.js';
 import { ALL_BROADCASTERS_ROOM_ID, openDatabase } from './db.js';
 import { authenticateDevice, touchLastSeen } from './identity.js';
+import { getActiveLicenseIdForDevice, setLicenseCardName } from './license-store.js';
 import { loadSession } from './v2-api.js';
 import type { CloudMatchRateLimitService } from './rate-limits.js';
 import type {
@@ -1303,6 +1304,17 @@ export function registerCloudMatchSocketHandlers(
         const membership = renameUnifiedBroadcaster(db, deviceId, parsed.data.broadcasterName, now());
         if (!membership) return { ok: false, code: 'not_registered', ...(requestId ? { requestId } : {}) };
         attribution?.renameBroadcaster(deviceId, membership.broadcasterName, now());
+        const renameNow = now();
+        const licenseDeviceId = (socket.data as AuthenticatedSocketData).licenseDeviceId
+          ?? (socket.data as AuthenticatedSocketData).licenseSession?.deviceId;
+        if (licenseDeviceId) {
+          try {
+            const licenseId = getActiveLicenseIdForDevice(db, licenseDeviceId, renameNow);
+            if (licenseId !== null) setLicenseCardName(db, licenseId, membership.broadcasterName, renameNow);
+          } catch {
+            // Card naming is best-effort; a successful cloud rename must not fail because of it.
+          }
+        }
         emitUnifiedChanged('renamed');
         return { ok: true, ...membership, ...(requestId ? { requestId } : {}) };
       },

@@ -1,4 +1,5 @@
 import { escapeAdminAttribute } from './admin-page.js';
+import { renderAdminD2Sidebar } from './admin-d2-theme.js';
 
 export function buildLicenseAdminPage(csrfToken: string): string {
   return `<!doctype html>
@@ -10,29 +11,21 @@ export function buildLicenseAdminPage(csrfToken: string): string {
   <title>DNF 密钥与主播管理</title>
   <link rel="stylesheet" href="/admin/licenses/style.css">
 </head>
-<body class="lic-body">
-  <div class="lic-shell">
-    <header class="lic-topbar">
-      <div class="lic-brand">
-        <div class="lic-logo">DNF</div>
-        <div class="lic-brand-copy">
-          <div class="lic-title-row">
-            <h1>密钥与主播管理</h1>
-            <a class="lic-nav-link" href="/admin">管理首页</a>
-            <a class="lic-nav-link" href="/admin/broadcasters">主播管理</a>
-            <a class="lic-nav-link" href="/admin/library">公共库管理</a>
-            <a class="lic-nav-link" href="/admin/voices">声音管理</a>
-          </div>
-          <p class="lic-sub">同设备多卡自动聚合 · 支持合并主播与指定添入卡密 · 三档云端库权限</p>
+<body class="lic-body d2-admin">
+  <div class="d2-layout">
+    ${renderAdminD2Sidebar('licenses')}
+    <div class="d2-main">
+      <header class="d2-topbar">
+        <span class="d2-crumbs">管理后台 / <b>密钥管理</b></span>
+        <div class="lic-top-actions">
+          <span id="refresh-status" class="lic-status-text" role="status">正在读取</span>
+          <button id="refresh-licenses" type="button" class="btn-ghost">刷新</button>
+          <button id="btn-open-merge" type="button" class="btn-ghost">🔗 合并主播</button>
+          <button id="btn-open-create" type="button" class="btn-primary">＋ 生成卡密</button>
         </div>
-      </div>
-      <div class="lic-top-actions">
-        <span id="refresh-status" class="lic-status-text" role="status">正在读取</span>
-        <button id="refresh-licenses" type="button" class="btn-ghost">刷新</button>
-        <button id="btn-open-merge" type="button" class="btn-ghost">🔗 合并主播</button>
-        <button id="btn-open-create" type="button" class="btn-primary">＋ 生成卡密</button>
-      </div>
-    </header>
+      </header>
+      <div class="lic-shell">
+        <div class="d2-page-head"><div><h2>密钥管理</h2><p>同设备多卡自动聚合 · 支持合并主播与指定添入卡密 · 三档云端库权限</p></div></div>
 
     <div id="message" class="lic-toast" role="status" hidden></div>
     <div id="pending-notice" class="lic-pending-bar" hidden>
@@ -79,6 +72,8 @@ export function buildLicenseAdminPage(csrfToken: string): string {
       <span id="license-count-summary">读取中...</span>
       <span>点击主播卡片「＋ 添入卡密」可精准归并单张卡密；「移出组」可随时拆出</span>
     </footer>
+      </div>
+    </div>
   </div>
 
   <!-- 弹窗：生成卡密 -->
@@ -244,21 +239,21 @@ export function buildLicenseAdminPage(csrfToken: string): string {
 
 export const LICENSE_ADMIN_CSS = String.raw`
 :root {
-  color-scheme: dark;
-  --bg: #0b0f17;
-  --card: #121824;
-  --surface: #171f2e;
-  --surface-hover: #1e283b;
-  --line: #263147;
-  --line-strong: #364666;
-  --text: #e6edf7;
-  --muted: #8b9bb4;
-  --primary: #4da3ff;
-  --primary-fg: #071220;
-  --accent: #38bdf8;
-  --success: #34d399;
-  --warn: #fbbf24;
-  --danger: #f87171;
+  color-scheme: light;
+  --bg: #f0f2f5;
+  --card: #ffffff;
+  --surface: #fafafa;
+  --surface-hover: #f0f2f5;
+  --line: #f0f0f0;
+  --line-strong: #d9d9d9;
+  --text: #262626;
+  --muted: #8c8c8c;
+  --primary: #1677ff;
+  --primary-fg: #ffffff;
+  --accent: #1677ff;
+  --success: #389e0d;
+  --warn: #d48806;
+  --danger: #cf1322;
 }
 * { box-sizing: border-box; }
 html, body {
@@ -365,7 +360,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .lic-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1; justify-content: flex-end; }
 .lic-filters input[type="search"], .lic-filters select,
 .lic-dialog input, .lic-dialog select, .lic-dialog textarea {
-  background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  background: #fff; border: 1px solid #d9d9d9; border-radius: 6px;
   padding: 6px 10px; font-size: 13px; color: var(--text); outline: none;
 }
 .lic-filters input[type="search"] { width: 260px; max-width: 100%; }
@@ -394,7 +389,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   padding: 11px 16px; display: flex; align-items: center; justify-content: space-between;
   gap: 12px; flex-wrap: wrap; cursor: pointer; transition: background 120ms ease;
 }
-.group-head:hover { background: rgba(255,255,255,0.025); }
+.group-head:hover { background: rgba(0,0,0,0.02); }
 .group-left { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
 .group-avatar {
   width: 39px; height: 39px; border-radius: 10px; flex-shrink: 0;
@@ -406,13 +401,13 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .group-name { font-size: 15px; font-weight: 700; }
 .group-meta { font-size: 12px; color: var(--muted); margin-top: 3px; display: flex; gap: 8px; flex-wrap: wrap; }
 .group-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; flex-shrink: 0; }
-.group-body { background: rgba(11,15,23,0.45); }
+.group-body { background: #fafafa; }
 
 .lic-row {
   padding: 10px 16px; border-top: 1px solid var(--line);
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
 }
-.lic-row:hover { background: rgba(255,255,255,0.02); }
+.lic-row:hover { background: rgba(0,0,0,0.02); }
 .lic-row-left { display: flex; align-items: center; gap: 10px; min-width: 240px; flex: 1; }
 .lic-id-badge {
   min-width: 44px; text-align: center; padding: 3px 8px; border-radius: 7px; font-size: 12.5px; font-weight: 700;
@@ -437,8 +432,8 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px;
   font-size: 11.5px; font-weight: 600; white-space: nowrap;
 }
-.pill-direct { background: rgba(251,191,36,0.16); color: var(--warn); border: 1px solid rgba(251,191,36,0.38); }
-.pill-review { background: rgba(77,163,255,0.16); color: var(--primary); border: 1px solid rgba(77,163,255,0.38); }
+.pill-direct { background: #e6f4ff; color: var(--primary); border: 1px solid #91caff; }
+.pill-review { background: #fffbe6; color: var(--warn); border: 1px solid #ffe58f; }
 .pill-sync { background: rgba(139,155,180,0.12); color: var(--muted); border: 1px solid var(--line); }
 .pill-merge { background: rgba(56,189,248,0.16); color: var(--accent); border: 1px solid rgba(56,189,248,0.36); }
 .pill-ok { background: rgba(52,211,153,0.14); color: var(--success); border: 1px solid rgba(52,211,153,0.35); }
@@ -462,7 +457,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   background: var(--card); border: 1px solid var(--primary); color: var(--text);
   box-shadow: 0 12px 32px rgba(0,0,0,0.45); font-size: 13px;
 }
-.lic-toast.error { border-color: var(--danger); color: #fecaca; }
+.lic-toast.error { border-color: var(--danger); color: var(--danger); }
 .lic-toast[hidden], .lic-pending-bar[hidden] { display: none; }
 .lic-pending-bar {
   flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -478,7 +473,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   background: var(--card); color: var(--text); overflow: hidden;
   box-shadow: 0 24px 60px rgba(0,0,0,0.6);
 }
-.lic-dialog::backdrop { background: rgba(5,8,14,0.68); backdrop-filter: blur(4px); }
+.lic-dialog::backdrop { background: rgba(0,0,0,0.45); backdrop-filter: blur(4px); }
 .lic-dialog-form { display: flex; flex-direction: column; gap: 14px; padding: 18px 20px; max-height: calc(100vh - 34px); overflow-y: auto; }
 .lic-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .lic-dialog-head h2 { margin: 0; font-size: 16px; font-weight: 700; }
@@ -513,7 +508,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .lic-error-box {
   padding: 9px 12px; border-radius: 9px;
   background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.4);
-  color: #fecaca; font-size: 12px;
+  color: var(--danger); font-size: 12px;
 }
 .lic-radio-group { display: flex; flex-direction: column; gap: 8px; }
 .lic-radio-card {
@@ -730,7 +725,7 @@ export const LICENSE_ADMIN_JS = String.raw`
       if (sf !== 'all' && statusOf(item) !== sf) return false;
       if (q) {
         const dev = deviceOf(item.boundDeviceId);
-        const hay = ['#' + item.id, item.label, item.broadcasterGroupName, item.boundDeviceId, dev?.broadcasterName, revealed.get(item.id)]
+        const hay = ['#' + item.id, item.cardName, item.label, item.broadcasterGroupName, item.boundDeviceId, dev?.broadcasterName, revealed.get(item.id)]
           .filter(Boolean).join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
@@ -783,13 +778,9 @@ export const LICENSE_ADMIN_JS = String.raw`
 
     const meta = node('div', undefined, 'lic-row-meta');
     const top = node('div', undefined, 'lic-row-top');
-    const dev = deviceOf(item.boundDeviceId);
-    const originalOwner = dev?.broadcasterName || item.label || '';
-    if (showOwner) {
-      top.append(node('span', item.broadcasterGroupName || originalOwner || item.boundDeviceId || '未绑定', 'lic-row-owner'));
-    } else if (originalOwner) {
-      top.append(node('span', originalOwner, 'lic-row-owner'));
-    }
+    const cardName = item.cardName || item.label || (item.boundDeviceId ? '未命名卡密 #' + item.id : '未绑定卡密 #' + item.id);
+    const ownerTitle = showOwner && item.broadcasterGroupName ? item.broadcasterGroupName + ' · ' + cardName : cardName;
+    top.append(node('span', ownerTitle, 'lic-row-owner'));
     const st = statusOf(item);
     const stText = { active: '可用', pending: '未激活', expired: '已过期', disabled: '已禁用' }[st];
     const stCls = { active: 'pill-ok', pending: 'pill-pending', expired: 'pill-danger', disabled: 'pill-danger' }[st];
@@ -802,7 +793,7 @@ export const LICENSE_ADMIN_JS = String.raw`
     const sub = node('div', undefined, 'lic-row-sub');
     sub.append(node('span', '设备：' + (item.boundDeviceId || '未绑定'), 'mono'));
     sub.append(node('span', '· 前缀：' + (policyNames[item.playerNamePolicy] || '清理一次')));
-    if (item.label && item.label !== originalOwner) sub.append(node('span', '· 备注：' + item.label));
+    if (item.label && item.label !== cardName) sub.append(node('span', '· 备注：' + item.label));
     meta.append(sub);
     left.append(meta);
     row.append(left);
@@ -1027,7 +1018,7 @@ export const LICENSE_ADMIN_JS = String.raw`
       audit: '操作记录', policy: '配置战力前缀策略', library: '配置云端库推送权限',
     };
     $('dialog-title').textContent = titles[action];
-    $('dialog-subtitle').textContent = '#' + item.id + ' · ' + (item.broadcasterGroupName || deviceOf(item.boundDeviceId)?.broadcasterName || item.label || '未备注');
+    $('dialog-subtitle').textContent = '#' + item.id + ' · ' + (item.cardName || item.label || item.broadcasterGroupName || deviceOf(item.boundDeviceId)?.broadcasterName || '未备注');
     $('dialog-error').hidden = true;
     $('dialog-preview').hidden = action === 'library' || action === 'audit';
     $('dialog-cancel').textContent = action === 'audit' ? '关闭' : '取消';
@@ -1195,7 +1186,7 @@ export const LICENSE_ADMIN_JS = String.raw`
       if (ownedIds.has(item.id)) return false;
       if (!q) return true;
       const dev = deviceOf(item.boundDeviceId);
-      const hay = ['#' + item.id, item.broadcasterGroupName, dev?.broadcasterName, item.boundDeviceId, item.label].filter(Boolean).join(' ').toLowerCase();
+      const hay = ['#' + item.id, item.cardName, item.broadcasterGroupName, dev?.broadcasterName, item.boundDeviceId, item.label].filter(Boolean).join(' ').toLowerCase();
       return hay.includes(q);
     });
     $('add-group-count').textContent = '已选 ' + addGroupSelected.size + ' 张';
