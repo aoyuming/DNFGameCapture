@@ -2,7 +2,7 @@
 
 > 本文档随每次重要 Git 提交同步更新，专门记录代码里看不出来或极易踩坑的环境约定、架构约束与近期改动，方便下一位 AI 快速接手，不走回头路。
 >
-> **最后更新**：2026-12-18（当前客户端版本：v6.1.2 / 分支 `codex/editable-seat-label-txt-prefix`）
+> **最后更新**：2026-12-18（当前客户端版本：v6.1.3 / 分支 `codex/editable-seat-label-txt-prefix`）
 
 ---
 
@@ -24,7 +24,7 @@
   - **每次改完前端文件必须同步复制到 `x64\Release\web前端\`**（纯前端改动无需重新编译 EXE，刷新或重开软件即生效）。
 - **客户端发版与打包注意事项**：
   - 升级版本号需同步更新：`DNFGameCaptureDlg.h`（`CURRENT_VERSION`）、`DNFGameCapture.rc`（**UTF-16LE BOM，编辑时务必保持编码不破坏中文资源**）、`web前端/index.html` 与 `main.js`（`WEB_LAYOUT_VERSION` 及 `?v=` 缓存参数）、`scripts/build-and-package-client.ps1`、`scripts/package-production-client.ps1`、`scripts/installer/DNFGameCapture-setup.iss`、`README.md` 与 `DNFGameCapture/README.md`。
-  - 使用 `powershell -ExecutionPolicy Bypass -File scripts\package-production-client.ps1 -ClientVersion '6.1.2'` 生成 `C:\Users\BRO\source\repos\DNFGameCapture\x64\Release\update_v612.zip`（脚本会自动校验 EXE `FileVersion`、生产 OSS manifest、`web前端/` SHA256 与音频文件）。
+  - 使用 `powershell -ExecutionPolicy Bypass -File scripts\package-production-client.ps1 -ClientVersion '6.1.3'` 生成 `C:\Users\BRO\source\repos\DNFGameCapture\x64\Release\update_v613.zip`（脚本会自动校验 EXE `FileVersion`、生产 OSS manifest、`web前端/` SHA256 与音频文件）。
 - **本机客户端 SQLite 位置**：`C:\Users\BRO\AppData\Roaming\DNFGameCapture\production\player_library.db`（测试时请用临时目录隔离，切勿直接改脏此库）。
 
 ### 1.2 服务端构建与一键部署（`cloud-match-server`）
@@ -132,8 +132,8 @@
 - **客户端右侧主播栏思维导图重构 + 局域网双机云端广播 + 动态扩宽（2026-12-18）**：
   - **服务端**（`cloud-match-server/src/unified.ts`、`socket.ts`）：新增向下兼容的无 ACK 事件 `client:lan_peer`（60 次/分窗口限流 + 变化去重），在 `buildUnifiedDirectory` 为在线主播附带 `lanPeer`（若对端同在线则自动补齐实时主播名与版本号，断线自动清空）。
   - **客户端 C++**（`KeyMappingLanService.{h,cpp}`、`CloudMatchClient.{h,cpp}`、`WebScoreDlg.{h,cpp}`、`DNFGameCaptureDlg.cpp`）：局域网双机握手（`hello`/`accepted`）额外交换可选 `cloudDeviceId` 与 `clientVersion` 并通过 `SetLanPeerStatus` 上报云端；新增 `SetBroadcasterSidebarExtraWidth` 接入 `GetReferenceClientWidth()`，按同步级数动态扩宽主窗口且不压缩左侧比分板。
-  - **前端**（`web前端/{index.html, main.js, style.css}`，`WEB_LAYOUT_VERSION = 20261218-6.1.2-22`）：重做多主源多级级联思维导图（圆角正交树干分叉箭线、流动动画、自适应节点宽、悬停血缘高亮与详情浮层、`定位`/`全景图` 弹窗）、双机成对合并卡片、离线默认折叠无嵌套滚动、以及图谱优先 + 击杀有数据优先的动态垂直预算；覆盖全部 5 套主题，并同步至 `x64\Release\web前端\`。
-  - **验证与部署**：服务端 `npm run build`、4 套后台 JS `new Function` 语法检查与 `client:lan_peer` Socket.IO 集成测试全通过，已部署至 `47.109.149.111`（备份 `/var/backups/dnf-cloud-match/upgrade-20261217T175258Z-L8d4HT`，线上 `socket.js`/`unified.js` SHA256 与本地一致，`18880/18881` 健康检查通过）；Release x64 EXE 编译通过，纯正式前端无头 Edge 端到端与 0/1/2/5 条击杀 + 多在线主播垂直预算测试全通过。
+  - **前端**（`web前端/{index.html, main.js, style.css}`，`WEB_LAYOUT_VERSION = 20261218-6.1.3-1`）：重做多主源多级级联思维导图（圆角正交树干分叉箭线、流动动画、自适应节点宽、悬停血缘高亮与详情浮层、`定位`/`全景图` 弹窗）、双机成对合并卡片、离线默认折叠无嵌套滚动、以及图谱优先 + 击杀有数据优先的动态垂直预算；覆盖全部 5 套主题，并同步至 `x64\Release\web前端\`。
+  - **发版与验证**：版本号升至 `6.1.3`（`FileVersion 6.1.3.0`，已生成并通过 `package-production-client.ps1` 校验 `x64\Release\update_v613.zip`）；服务端 `npm run build`、4 套后台 JS `new Function` 语法检查与 `client:lan_peer` Socket.IO 集成测试全通过，已部署至 `47.109.149.111`（备份 `/var/backups/dnf-cloud-match/upgrade-20261217T175258Z-L8d4HT`，线上 `socket.js`/`unified.js` SHA256 与本地一致，`18880/18881` 健康检查通过）；纯正式前端无头 Edge 端到端与 0/1/2/5 条击杀 + 多在线主播垂直预算测试全通过。
 
 - **管理后台重点信息强调色（2026-12-17，仅 UI）**：
   - 在 `admin-d2-theme.ts` 的 `D2_ADMIN_CSS` 新增「D2 重点信息层级」：实体名称/表格标题/选中态用深蓝 `#0958d9`（激活 `#003eb3`），版本标签用紫 `#531dab`（`#f9f0ff` 底、`#d3adf7` 边），页面/区块标题用深墨蓝 `#0b2e59`，无语义色的关键 KPI 数字用 `#0958d9`，首页四入口标题跟随金/蓝/绿/紫模块色；覆盖主播管理、密钥管理、公共库、声音、首页与 TTS 页。

@@ -1,7 +1,7 @@
 ﻿param(
     [string]$ReleaseDir = '',
     [string]$OutputPath = '',
-    [string]$ClientVersion = '6.1.2'
+    [string]$ClientVersion = '6.1.3'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

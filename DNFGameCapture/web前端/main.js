@@ -89,7 +89,7 @@ let pendingAliasPopoverName = '';
 let pendingAliasPopoverInput = null;
 let activeAliasPopoverInput = null;
 let ignoreNextDocumentClickUntil = 0;
-const WEB_LAYOUT_VERSION = '20261218-6.1.2-22';
+const WEB_LAYOUT_VERSION = '20261218-6.1.3-1';
 
 const PENDING_DELETE_GAME_IDS_STORAGE_KEY = 'dnf_pending_delete_game_ids_v1';
 let pendingDeleteGameIdRequests = [];
