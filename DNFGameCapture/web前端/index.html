@@ -4,9 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>DNF点将工具</title>
-    <meta name="dnf-web-layout-version" content="20261215-6.1.2-1">
-    <link rel="stylesheet" href="style.css?v=20261215-6.1.2-1">
-    <link rel="stylesheet" href="scene-rules-ui.css?v=20261215-6.1.2-1">
+    <meta name="dnf-web-layout-version" content="20261218-6.1.2-22">
+    <link rel="stylesheet" href="style.css?v=20261218-6.1.2-22">
+    <link rel="stylesheet" href="scene-rules-ui.css?v=20261218-6.1.2-22">
 </head>
 <body>
     <svg class="rd-sprite" width="0" height="0" aria-hidden="true" focusable="false">
@@ -185,30 +185,52 @@
 
         <aside class="broadcaster-sidebar" id="broadcaster-sidebar" aria-label="主播列表">
             <div class="broadcaster-sidebar-header">
-                <div>
+                <div class="broadcaster-sidebar-heading-row">
                     <div class="broadcaster-sidebar-title">主播列表</div>
                     <div class="broadcaster-sidebar-subtitle" id="broadcaster-cloud-status">尚未连接云端</div>
                 </div>
                 <button class="broadcaster-refresh" id="btn-cloud-refresh-broadcasters" title="刷新主播列表" aria-label="刷新主播列表">↻</button>
             </div>
             <div class="broadcaster-self" id="broadcaster-self">
-                <div class="broadcaster-self-label">本机主播</div>
                 <div class="broadcaster-self-row">
+                    <span class="broadcaster-self-tag">本机</span>
                     <input id="cloud-broadcaster-name-input" type="text" maxlength="32" placeholder="首次联网后填写名称" autocomplete="off">
                     <button id="btn-cloud-rename-broadcaster" title="修改主播名称">保存</button>
                 </div>
-                <div class="broadcaster-self-note">名称用于其他主播识别和同步比赛数据</div>
             </div>
-            <section class="broadcaster-list-section unified">
-                <div class="broadcaster-section-heading">
-                    <span>全部主播</span>
-                    <span id="broadcaster-list-count">0 在线 · 0 离线</span>
+            <div class="broadcaster-scroll-area" id="broadcaster-scroll-area">
+                <section class="bm-graph-section" id="broadcaster-mindmap-section" aria-label="实时同步关系">
+                    <div class="bm-sec-head" id="broadcaster-mindmap-head">
+                        <span class="bm-sec-title" id="broadcaster-mindmap-title">实时同步关系</span>
+                        <span class="bm-sec-actions">
+                            <button type="button" class="bm-sec-btn" id="btn-broadcaster-focus-me" title="定位到本机节点" hidden>定位</button>
+                            <button type="button" class="bm-sec-btn" id="btn-broadcaster-zoom" title="打开同步关系全景图" hidden>全景图</button>
+                        </span>
+                    </div>
+                    <div class="bm-mindmap-canvas" id="broadcaster-mindmap-canvas" hidden></div>
+                    <div class="bm-empty-bar" id="broadcaster-mindmap-empty">
+                        <span>暂无实时同步</span>
+                        <span class="bm-empty-tip">点下方主播预览发起</span>
+                    </div>
+                </section>
+                <section class="broadcaster-list-section unified">
+                    <div class="broadcaster-section-heading">
+                        <span id="broadcaster-list-title">在线主播</span>
+                        <span id="broadcaster-list-count">0 在线 · 0 离线</span>
+                    </div>
+                    <div class="broadcaster-list" id="broadcaster-list"></div>
+                </section>
+                <div class="bm-offline-wrap" id="broadcaster-offline-wrap" hidden>
+                    <button type="button" class="bm-offline-toggle" id="btn-broadcaster-offline-toggle" aria-expanded="false">
+                        <span id="broadcaster-offline-label">离线主播（0 位 · 保留 24 小时快照）</span>
+                        <span id="broadcaster-offline-arrow">展开 ▼</span>
+                    </button>
+                    <div class="broadcaster-list bm-offline-list" id="broadcaster-offline-list" hidden></div>
                 </div>
-                <div class="broadcaster-list" id="broadcaster-list"></div>
-            </section>
-            <div class="broadcaster-relation-summary" id="broadcaster-relation-summary">同步关系将在连接后显示</div>
-            <section class="rd-feed" aria-label="击杀动态">
-                <div class="rd-feed-title"><span>击杀动态</span><span id="rd-feed-count"></span></div>
+            </div>
+            <div class="broadcaster-relation-summary" id="broadcaster-relation-summary" hidden>同步关系将在连接后显示</div>
+            <section class="rd-feed is-empty" aria-label="击杀动态">
+                <div class="rd-feed-title"><span>击杀动态</span><span id="rd-feed-count">暂无击杀记录</span></div>
                 <div class="rd-feed-list" id="rd-feed-list"><div class="rd-feed-empty">暂无击杀记录</div></div>
             </section>
         </aside>
@@ -789,9 +811,27 @@
         </section>
     </div>
 
-    <script src="scene-rules.js?v=20261215-6.1.2-1" defer></script>
-    <script src="main.js?v=20261215-6.1.2-1" defer></script>
-    <script src="scene-rules-ui.js?v=20261215-6.1.2-1" defer></script>
-    <script src="scene-state-ui.js?v=20261215-6.1.2-1" defer></script>
+    <div class="bm-zoom-overlay" id="broadcaster-zoom-overlay" aria-hidden="true">
+        <div class="bm-zoom-modal" role="dialog" aria-modal="true" aria-labelledby="bm-zoom-title">
+            <div class="bm-zoom-head">
+                <h3 id="bm-zoom-title">实时同步关系全景图（悬停节点可追踪上下游链路）</h3>
+                <button type="button" class="bm-zoom-close" id="btn-broadcaster-zoom-close" title="关闭">&times;</button>
+            </div>
+            <div class="bm-zoom-legend">
+                <span><strong>主源</strong>：上游原始数据来源</span>
+                <span class="bm-legend-relay"><strong>中转</strong>：接收上游并向下游同步</span>
+                <span class="bm-legend-follow"><strong>跟随</strong>：实时同步接收端</span>
+                <span class="bm-legend-dual"><strong>双机</strong>：局域网双机协同合并展示</span>
+            </div>
+            <div class="bm-mindmap-canvas bm-zoom-canvas" id="broadcaster-zoom-canvas"></div>
+        </div>
+    </div>
+
+    <div class="bm-hover-popover" id="broadcaster-hover-popover" aria-hidden="true"></div>
+
+    <script src="scene-rules.js?v=20261218-6.1.2-22" defer></script>
+    <script src="main.js?v=20261218-6.1.2-22" defer></script>
+    <script src="scene-rules-ui.js?v=20261218-6.1.2-22" defer></script>
+    <script src="scene-state-ui.js?v=20261218-6.1.2-22" defer></script>
 </body>
 </html>

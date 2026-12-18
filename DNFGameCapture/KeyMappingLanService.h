@@ -41,6 +41,8 @@ struct KeyMappingLanStatusSnapshot
     bool teamSyncAutoSend = false;
     std::string status;
     std::string remoteDeviceName;
+    std::string remoteCloudDeviceId;
+    std::string remoteClientVersion;
     std::string serverId;
     std::string serverAddress;
     std::string pairCode;
@@ -77,6 +79,7 @@ public:
     void PushRemoteNotice(const std::string& kind, const std::string& message);
     void PushRemoteConsoleLogs(const std::string& logsJsonArray);
     void SetRole(KeyMappingLanRole role);
+    void SetLocalCloudIdentity(const std::string& cloudDeviceId, const std::string& clientVersion);
     bool StartServer(unsigned short port, const std::string& pairCode,
         const std::string& serverId, const std::string& deviceName, std::string& error);
     bool StartClient(const std::string& address, unsigned short port,
@@ -131,6 +134,8 @@ private:
     KeyMappingLanStatusSnapshot m_status;
     std::string m_deviceName;
     std::string m_localDeviceId;
+    std::string m_localCloudDeviceId;
+    std::string m_localClientVersion;
 
     mutable std::mutex m_callbackMutex;
     StateChangedCallback m_stateChangedCallback;

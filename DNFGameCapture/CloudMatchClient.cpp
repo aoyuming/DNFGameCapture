@@ -673,6 +673,34 @@ public:
         return dispatched;
     }
 
+    void SetLanPeerStatus(bool connected, const std::string& role,
+        const std::string& peerName, const std::string& peerDeviceId,
+        const std::string& peerVersion)
+    {
+        LanPeerState next;
+        next.connected = connected && !peerName.empty();
+        if (next.connected) {
+            next.role = (role == "client") ? "client" : "server";
+            next.peerName = peerName;
+            next.peerDeviceId = peerDeviceId;
+            next.peerVersion = peerVersion;
+        }
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            changed = (desiredLanPeer.connected != next.connected) ||
+                (desiredLanPeer.role != next.role) ||
+                (desiredLanPeer.peerName != next.peerName) ||
+                (desiredLanPeer.peerDeviceId != next.peerDeviceId) ||
+                (desiredLanPeer.peerVersion != next.peerVersion);
+            if (changed) {
+                desiredLanPeer = std::move(next);
+                lanPeerDirty = true;
+            }
+        }
+        if (changed) condition.notify_all();
+    }
+
 #ifdef CLOUD_MATCH_CLIENT_STANDALONE
     std::uint64_t ConfigureForTesting()
     {
@@ -1466,6 +1494,27 @@ private:
         bool sensitive = false;
         bool protectedResult = false;
     };
+
+    struct LanPeerState
+    {
+        bool connected = false;
+        std::string role;
+        std::string peerName;
+        std::string peerDeviceId;
+        std::string peerVersion;
+    };
+
+    static std::string EncodeLanPeerPacket(const LanPeerState& state)
+    {
+        json payload = {
+            { "connected", state.connected },
+            { "role", state.connected ? state.role : "standalone" },
+            { "peerName", state.connected ? state.peerName : "" },
+            { "peerDeviceId", state.connected ? state.peerDeviceId : "" },
+            { "peerVersion", state.connected ? state.peerVersion : "" }
+        };
+        return cloud_match::EncodeSocketEvent("client:lan_peer", payload);
+    }
 
     struct WebSocketConnection
     {
@@ -2433,6 +2482,19 @@ private:
                     if (!infoPacket.empty() &&
                         !SendText(connection, infoPacket, activeConfig.generation)) return false;
                 }
+                LanPeerState initialLanPeer;
+                bool sendInitialLan = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    initialLanPeer = desiredLanPeer;
+                    sendInitialLan = initialLanPeer.connected && !initialLanPeer.peerName.empty();
+                    lanPeerDirty = false;
+                }
+                if (sendInitialLan) {
+                    std::string lanPacket = EncodeLanPeerPacket(initialLanPeer);
+                    if (!lanPacket.empty() &&
+                        !SendText(connection, lanPacket, activeConfig.generation)) return false;
+                }
                 return true;
             }
             cloud_match::SocketIoConnectError connectError;
@@ -2700,6 +2762,28 @@ private:
         ProcessRegistrationCommands(activeConfig);
         if (ShouldAbort(activeConfig.generation)) return false;
         ExpireQueuedTransientRequests(activeConfig.generation);
+
+        {
+            LanPeerState pendingLanPeer;
+            bool needSendLan = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (lanPeerDirty) {
+                    pendingLanPeer = desiredLanPeer;
+                    lanPeerDirty = false;
+                    needSendLan = true;
+                }
+            }
+            if (needSendLan) {
+                std::string lanPacket = EncodeLanPeerPacket(pendingLanPeer);
+                if (!lanPacket.empty() &&
+                    !SendText(connection, lanPacket, activeConfig.generation)) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    lanPeerDirty = true;
+                    return false;
+                }
+            }
+        }
 
         for (;;) {
             Command command;
@@ -3514,6 +3598,8 @@ private:
 
     std::unordered_map<std::uint64_t, PendingAck> pendingAcks;
     std::uint64_t nextAckId = 1;
+    LanPeerState desiredLanPeer;
+    bool lanPeerDirty = false;
 #ifdef CLOUD_MATCH_CLIENT_STANDALONE
     std::size_t rememberedJoinSendCountForTesting = 0;
 #endif
@@ -3680,6 +3766,13 @@ void CloudMatchClient::SetClientVersion(const std::string& version)
     }
     std::lock_guard<std::mutex> lock(ClientVersionMutex());
     ClientVersionStorage() = clean;
+}
+
+void CloudMatchClient::SetLanPeerStatus(bool connected, const std::string& role,
+    const std::string& peerName, const std::string& peerDeviceId,
+    const std::string& peerVersion)
+{
+    if (impl_) impl_->SetLanPeerStatus(connected, role, peerName, peerDeviceId, peerVersion);
 }
 
 void CloudMatchClient::SetMessageCallback(MessageCallback callback)

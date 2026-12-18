@@ -89,7 +89,7 @@ let pendingAliasPopoverName = '';
 let pendingAliasPopoverInput = null;
 let activeAliasPopoverInput = null;
 let ignoreNextDocumentClickUntil = 0;
-const WEB_LAYOUT_VERSION = '20261215-6.1.2-1';
+const WEB_LAYOUT_VERSION = '20261218-6.1.2-22';
 
 const PENDING_DELETE_GAME_IDS_STORAGE_KEY = 'dnf_pending_delete_game_ids_v1';
 let pendingDeleteGameIdRequests = [];
@@ -784,6 +784,9 @@ function applyWebTheme(value) {
     document.documentElement.dataset.theme = theme;
     const select = document.getElementById('web-theme-select');
     if (select && select.value !== theme) select.value = theme;
+    if (typeof redrawBroadcasterMindmapArrows === 'function') {
+        requestAnimationFrame(() => redrawBroadcasterMindmapArrows());
+    }
     return theme;
 }
 
@@ -3738,84 +3741,834 @@ function appendBroadcasterRelation(container, text, kind = '') {
     container.appendChild(tag);
 }
 
-function cloudBroadcasterVersionText(member) {
-    const raw = String(member?.clientVersion || '').trim();
+const BM_AVATAR_COLORS = ['#e05260', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#06b6d4', '#ec4899', '#14b8a6'];
+const BM_SIDEBAR_BASE_WIDTH = 280;
+let bmOfflineExpanded = false;
+let bmLastRenderSignature = '';
+let bmLastFocusPairKey = '';
+let bmLastViewModel = null;
+let bmSvgMarkerSeq = 0;
+let bmLastReportedExtraWidth = -1;
+
+function syncBroadcasterSidebarWidthForDepth(maxDepth) {
+    const depth = Math.max(0, Number(maxDepth) || 0);
+    // 0~1级用默认 280px；2级用 312px(+32)；3级及以上封顶 428px(+148)，由宿主窗口同步扩宽，绝不压缩左侧
+    const targetWidth = depth >= 3 ? 428 : (depth === 2 ? 312 : BM_SIDEBAR_BASE_WIDTH);
+    const extraWidth = Math.max(0, targetWidth - BM_SIDEBAR_BASE_WIDTH);
+    document.documentElement.style.setProperty('--bm-sidebar-width', `${targetWidth}px`);
+    if (extraWidth !== bmLastReportedExtraWidth) {
+        bmLastReportedExtraWidth = extraWidth;
+        window.chrome?.webview?.postMessage({
+            action: 'cmd_set_broadcaster_sidebar_extra_width',
+            extraWidth
+        });
+    }
+}
+
+function normalizeBroadcasterVersionText(rawValue) {
+    const raw = String(rawValue || '').trim();
     if (!raw) return '';
     const clean = raw.replace(/[^0-9A-Za-z._+-]/g, '').slice(0, 24);
     return clean ? (/^v/i.test(clean) ? clean : `v${clean}`) : '';
+}
+
+function cloudBroadcasterVersionText(member) {
+    return normalizeBroadcasterVersionText(member?.clientVersion);
 }
 
 function setTextIfChanged(node, text) {
     if (node && node.textContent !== text) node.textContent = text;
 }
 
-function buildBroadcasterCard(member) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    const heading = document.createElement('span');
-    heading.className = 'broadcaster-card-heading';
-    const dot = document.createElement('span');
-    dot.className = 'broadcaster-presence-dot';
-    const name = document.createElement('span');
-    name.className = 'broadcaster-card-name';
-    const version = document.createElement('span');
-    version.className = 'broadcaster-card-version';
-    heading.append(dot, name, version);
-    const meta = document.createElement('span');
-    meta.className = 'broadcaster-card-meta';
-    const relations = document.createElement('span');
-    relations.className = 'broadcaster-card-relations';
-    button.append(heading, meta, relations);
-    updateBroadcasterCard(button, member);
-    return button;
+function bmAvatarColor(name, online) {
+    if (!online) return '#64748b';
+    let hash = 0;
+    for (const ch of String(name || '?')) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+    return BM_AVATAR_COLORS[hash % BM_AVATAR_COLORS.length];
 }
 
-// 只修改有变化的属性和文字，保留卡片节点（以及侧栏注入的头像），刷新时不会闪烁。
-function updateBroadcasterCard(button, member) {
-    const deviceId = String(member?.deviceId || '');
-    const hasSnapshot = Number(member?.snapshotRevision || 0) > 0;
-    const online = member?.online === true;
-    button.dataset.deviceId = deviceId;
-    button.classList.add('broadcaster-card');
-    button.classList.toggle('online', online);
-    button.classList.toggle('offline', !online);
-    if (button.disabled !== !hasSnapshot) button.disabled = !hasSnapshot;
+function bmLocalClientVersionText() {
+    const el = document.getElementById('rd-version');
+    const txt = el ? el.textContent.trim() : '';
+    return normalizeBroadcasterVersionText(txt);
+}
 
-    const name = button.querySelector('.broadcaster-card-name');
-    const nameText = String(member?.broadcasterName || '未命名主播');
-    setTextIfChanged(name, nameText);
-    if (name && name.title !== nameText) name.title = nameText;
+function buildBroadcasterViewModel(state) {
+    const selfId = String(state?.unifiedPool?.deviceId || '');
+    const selfNameRaw = String(state?.broadcasterName || state?.unifiedPool?.broadcasterName || '本机').trim() || '本机';
+    const rawList = sortBroadcasterDirectory(state?.broadcasters || []);
+    const rawById = new Map();
+    rawList.forEach(item => {
+        const id = String(item?.deviceId || '');
+        if (id) rawById.set(id, item);
+    });
 
-    const version = button.querySelector('.broadcaster-card-version');
-    const versionText = cloudBroadcasterVersionText(member);
-    setTextIfChanged(version, versionText);
-    if (version) {
-        version.hidden = !versionText;
-        const versionTitle = versionText ? `软件版本 ${versionText}` : '';
-        if (version.title !== versionTitle) version.title = versionTitle;
+    const localLan = (typeof keyMappingSettings !== 'undefined' && keyMappingSettings?.lan) ? keyMappingSettings.lan : null;
+    const rawRelations = Array.isArray(state?.realtimeRelations) ? state.realtimeRelations : [];
+    const relationNodeSet = new Set();
+    rawRelations.forEach(rel => {
+        const tid = String(rel?.targetDeviceId || '');
+        const vid = String(rel?.viewerDeviceId || '');
+        if (tid) relationNodeSet.add(tid);
+        if (vid) relationNodeSet.add(vid);
+    });
+
+    const nodeMap = new Map();
+    rawList.forEach(item => {
+        const id = String(item?.deviceId || '');
+        if (!id) return;
+        const lp = item?.lanPeer && item.lanPeer.connected && item.lanPeer.peerName ? item.lanPeer : null;
+        nodeMap.set(id, {
+            id,
+            name: String(item?.broadcasterName || '未命名主播'),
+            ver: cloudBroadcasterVersionText(item),
+            online: item?.online === true,
+            hasSnapshot: Number(item?.snapshotRevision || 0) > 0,
+            snapshotRevision: Number(item?.snapshotRevision || 0),
+            receivedAt: Number(item?.receivedAt || 0),
+            offlineExpiresAt: Number(item?.offlineExpiresAt || 0),
+            updatedAtText: Number(item?.snapshotRevision || 0) > 0
+                ? cloudBroadcasterTime(item?.receivedAt)
+                : '暂无快照',
+            offlineText: item?.online === true ? '' : cloudOfflineElapsed(item?.offlineExpiresAt),
+            isSelf: !!selfId && id === selfId,
+            lanRole: lp?.role || '',
+            dualPeer: lp ? String(lp.peerName || '').trim() : '',
+            dualPeerVer: lp ? normalizeBroadcasterVersionText(lp.peerVersion) : '',
+            dualPeerDeviceId: lp && lp.peerDeviceId && lp.peerDeviceId !== id ? String(lp.peerDeviceId) : '',
+        });
+    });
+
+    // 确保本机节点存在于 nodeMap（用于思维导图、双机合并与悬浮详情）
+    if (selfId) {
+        const existingSelf = nodeMap.get(selfId);
+        const selfVer = existingSelf?.ver || bmLocalClientVersionText();
+        const selfNode = existingSelf || {
+            id: selfId,
+            name: selfNameRaw,
+            ver: selfVer,
+            online: state?.connected === true,
+            hasSnapshot: true,
+            snapshotRevision: 0,
+            receivedAt: 0,
+            offlineExpiresAt: 0,
+            updatedAtText: '实时',
+            offlineText: '',
+            isSelf: true,
+            lanRole: '',
+            dualPeer: '',
+            dualPeerVer: '',
+            dualPeerDeviceId: '',
+        };
+        selfNode.isSelf = true;
+        if (!selfNode.name) selfNode.name = selfNameRaw;
+        if (!selfNode.ver) selfNode.ver = selfVer;
+        if (localLan?.connected && localLan?.remoteDeviceName) {
+            const localPeerId = String(localLan.remoteCloudDeviceId || '').trim();
+            const linkedCloud = localPeerId && localPeerId !== selfId ? nodeMap.get(localPeerId) : null;
+            if (!selfNode.dualPeer) {
+                selfNode.dualPeer = linkedCloud?.name || String(localLan.remoteDeviceName).trim();
+            }
+            if (!selfNode.dualPeerVer) {
+                selfNode.dualPeerVer = linkedCloud?.ver || normalizeBroadcasterVersionText(localLan.remoteClientVersion) || selfNode.ver;
+            }
+            if (!selfNode.dualPeerDeviceId && localPeerId && localPeerId !== selfId) {
+                selfNode.dualPeerDeviceId = localPeerId;
+            }
+            if (!selfNode.lanRole) selfNode.lanRole = localLan.role === 'client' ? 'client' : 'server';
+        }
+        nodeMap.set(selfId, selfNode);
     }
 
-    const meta = button.querySelector('.broadcaster-card-meta');
-    const metaText = hasSnapshot
-        ? `${online ? '在线' : cloudOfflineElapsed(member?.offlineExpiresAt)} · 更新 ${cloudBroadcasterTime(member?.receivedAt)}`
-        : `${online ? '在线' : cloudOfflineElapsed(member?.offlineExpiresAt)} · 暂无比赛快照`;
-    setTextIfChanged(meta, metaText);
-    const metaTitle = online ? metaText : `${metaText} · 离线数据保留 24 小时`;
-    if (meta && meta.title !== metaTitle) meta.title = metaTitle;
-
-    const relations = button.querySelector('.broadcaster-card-relations');
-    const summary = cloudRelationSummary(deviceId);
-    const tags = [];
-    if (summary.syncedBy.length) tags.push([`被 ${summary.syncedBy.join('、')} 同步过`, '']);
-    if (summary.realtimeViewers.length) tags.push([`正在被 ${summary.realtimeViewers.join('、')} 实时同步`, 'live']);
-    if (summary.realtimeTargets.length) tags.push([`正在实时同步 ${summary.realtimeTargets.join('、')}`, 'following']);
-    if (!tags.length) tags.push(['暂无同步关系', 'muted']);
-    const signature = JSON.stringify(tags);
-    if (relations && relations.dataset.signature !== signature) {
-        relations.dataset.signature = signature;
-        relations.replaceChildren();
-        tags.forEach(([text, kind]) => appendBroadcasterRelation(relations, text, kind));
+    // 若局域网双机两端同时连上云端，自动合并为一个节点/一张卡片，避免重复出现两条
+    const aliasToPrimary = new Map();
+    const foldedIds = new Set();
+    const scorePrimary = (node) => {
+        let s = 0;
+        if (node.isSelf) s += 10000;
+        if (relationNodeSet.has(node.id)) s += 1000;
+        if (node.lanRole === 'server') s += 100;
+        if (node.hasSnapshot) s += 50;
+        s += Math.min(40, Math.floor((node.receivedAt || 0) / 1e8));
+        return s;
+    };
+    for (const node of [...nodeMap.values()]) {
+        if (foldedIds.has(node.id) || !node.online) continue;
+        const peerId = node.dualPeerDeviceId;
+        if (!peerId || peerId === node.id || foldedIds.has(peerId)) continue;
+        const peer = nodeMap.get(peerId);
+        if (!peer || !peer.online) continue;
+        const aScore = scorePrimary(node);
+        const bScore = scorePrimary(peer);
+        const primary = aScore >= bScore ? node : peer;
+        const secondary = primary === node ? peer : node;
+        primary.dualPeer = secondary.name || primary.dualPeer;
+        primary.dualPeerVer = secondary.ver || primary.dualPeerVer || primary.ver;
+        primary.dualPeerDeviceId = secondary.id;
+        if (!primary.hasSnapshot && secondary.hasSnapshot) {
+            primary.hasSnapshot = true;
+            primary.snapshotRevision = secondary.snapshotRevision;
+            primary.receivedAt = secondary.receivedAt;
+            primary.updatedAtText = secondary.updatedAtText;
+        }
+        foldedIds.add(secondary.id);
+        aliasToPrimary.set(secondary.id, primary.id);
     }
+
+    const resolveId = (id) => {
+        const clean = String(id || '');
+        return aliasToPrimary.get(clean) || clean;
+    };
+
+    // 构建多主源多级级联森林
+    const parentOf = new Map();
+    const childrenOf = new Map();
+    const graphNodeIds = new Set();
+    rawRelations.forEach(rel => {
+        const tid = resolveId(rel?.targetDeviceId);
+        const vid = resolveId(rel?.viewerDeviceId);
+        if (!tid || !vid || tid === vid) return;
+        if (!nodeMap.has(tid)) {
+            nodeMap.set(tid, {
+                id: tid,
+                name: String(rel?.targetName || cloudBroadcasterName(tid)),
+                ver: '',
+                online: true,
+                hasSnapshot: true,
+                snapshotRevision: 1,
+                receivedAt: 0,
+                offlineExpiresAt: 0,
+                updatedAtText: '实时',
+                offlineText: '',
+                isSelf: !!selfId && tid === selfId,
+                lanRole: '',
+                dualPeer: '',
+                dualPeerVer: '',
+                dualPeerDeviceId: '',
+            });
+        }
+        if (!nodeMap.has(vid)) {
+            nodeMap.set(vid, {
+                id: vid,
+                name: String(rel?.viewerName || cloudBroadcasterName(vid)),
+                ver: '',
+                online: true,
+                hasSnapshot: true,
+                snapshotRevision: 1,
+                receivedAt: 0,
+                offlineExpiresAt: 0,
+                updatedAtText: '实时',
+                offlineText: '',
+                isSelf: !!selfId && vid === selfId,
+                lanRole: '',
+                dualPeer: '',
+                dualPeerVer: '',
+                dualPeerDeviceId: '',
+            });
+        }
+        parentOf.set(vid, tid);
+        if (!childrenOf.has(tid)) childrenOf.set(tid, []);
+        if (!childrenOf.get(tid).includes(vid)) childrenOf.get(tid).push(vid);
+        graphNodeIds.add(tid);
+        graphNodeIds.add(vid);
+    });
+
+    const roots = [...graphNodeIds].filter(id => !parentOf.has(id));
+    const reached = new Set();
+    const markTree = (id) => {
+        if (reached.has(id)) return;
+        reached.add(id);
+        (childrenOf.get(id) || []).forEach(markTree);
+    };
+    roots.forEach(markTree);
+    graphNodeIds.forEach(id => {
+        if (!reached.has(id)) {
+            roots.push(id);
+            markTree(id);
+        }
+    });
+
+    const measureSubtree = (id, seen = new Set()) => {
+        if (seen.has(id)) return { depth: 1, count: 0, hasMe: false };
+        seen.add(id);
+        const kids = childrenOf.get(id) || [];
+        let maxChildDepth = 0;
+        let total = 1;
+        let hasMe = !!selfId && id === selfId;
+        kids.forEach(kid => {
+            const sub = measureSubtree(kid, seen);
+            if (sub.depth > maxChildDepth) maxChildDepth = sub.depth;
+            total += sub.count;
+            if (sub.hasMe) hasMe = true;
+        });
+        return { depth: 1 + maxChildDepth, count: total, hasMe };
+    };
+
+    const trees = roots.map(rootId => ({ rootId, ...measureSubtree(rootId) }))
+        .sort((a, b) => Number(b.hasMe) - Number(a.hasMe) || b.count - a.count);
+    const maxDepth = trees.reduce((acc, t) => Math.max(acc, t.depth), 0);
+
+    // 独立主播列表（排除本机、已合并折叠的副机、以及已在思维导图中的节点）
+    const others = [];
+    for (const item of rawList) {
+        const id = String(item?.deviceId || '');
+        if (!id || id === selfId || foldedIds.has(id) || graphNodeIds.has(id)) continue;
+        const node = nodeMap.get(id);
+        if (node) others.push(node);
+    }
+    const onlineOthers = others.filter(n => n.online);
+    const offlineOthers = others.filter(n => !n.online);
+
+    const totalOtherVisible = [...nodeMap.values()].filter(n => !n.isSelf && !foldedIds.has(n.id));
+    const totalOnlineCount = totalOtherVisible.filter(n => n.online).length;
+    const totalOfflineCount = totalOtherVisible.length - totalOnlineCount;
+
+    return {
+        selfId,
+        selfName: selfNameRaw,
+        connected: state?.connected === true,
+        nodeMap,
+        aliasToPrimary,
+        forest: { trees, parentOf, childrenOf, allNodes: graphNodeIds, maxDepth },
+        onlineOthers,
+        offlineOthers,
+        totalOnlineCount,
+        totalOfflineCount,
+    };
+}
+
+function bmTraceUpstreamNames(id, vm) {
+    const chain = [];
+    const seen = new Set([id]);
+    let cur = vm.forest.parentOf.get(id);
+    while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        const info = vm.nodeMap.get(cur);
+        chain.unshift(info ? (info.isSelf ? `我（${info.name}）` : info.name) : cur);
+        cur = vm.forest.parentOf.get(cur);
+    }
+    return chain;
+}
+
+function bmRenderBranchHtml(nodeId, depth, vm, visited) {
+    if (visited.has(nodeId)) return '';
+    visited.add(nodeId);
+    const info = vm.nodeMap.get(nodeId) || { id: nodeId, name: nodeId, online: true, isSelf: false };
+    const kids = (vm.forest.childrenOf.get(nodeId) || []).filter(cid => !visited.has(cid));
+    const hasKids = kids.length > 0;
+    const isMe = info.isSelf === true;
+    const isDual = !!info.dualPeer;
+    const role = depth === 0 ? 'root' : (hasKids ? 'relay' : 'leaf');
+    const primaryName = isMe ? (depth > 0 ? '我' : '我（本机）') : info.name;
+
+    const line1Right = (isMe && depth > 0)
+        ? '<button type="button" class="bm-stop-btn" data-bm-stop="1" title="停止实时同步">停止</button>'
+        : (role === 'root'
+            ? `<span class="bm-pill ${isMe ? 'me' : ''}">主源</span>`
+            : (role === 'relay' ? '<span class="bm-pill relay">中转</span>' : ''));
+
+    return `<div class="bm-branch" data-branch-node="${escapeHtml(nodeId)}">`
+        + `<div class="bm-node role-${role}${isMe ? ' is-me' : ''}${isDual ? ' is-dual' : ''}${hasKids ? ' has-children' : ''}"`
+        + ` data-node-id="${escapeHtml(nodeId)}" data-role="${role}" data-is-me="${isMe ? '1' : '0'}" data-bm-preview="${escapeHtml(nodeId)}">`
+        + `<div class="bm-node-row">`
+        + `<span class="bm-node-left"><span class="bm-dot${info.online ? '' : ' offline-dot'}"></span><span class="bm-name">${escapeHtml(primaryName)}</span></span>`
+        + line1Right
+        + `</div>`
+        + (isDual
+            ? `<div class="bm-node-row">`
+              + `<span class="bm-node-left"><span class="bm-dot dual-dot"></span><span class="bm-name peer-name">${escapeHtml(info.dualPeer)}</span></span>`
+              + `<span class="bm-pill dual">双机</span>`
+              + `</div>`
+            : '')
+        + `</div>`
+        + (hasKids
+            ? `<div class="bm-children">${kids.map(cid => bmRenderBranchHtml(cid, depth + 1, vm, visited)).join('')}</div>`
+            : '')
+        + `</div>`;
+}
+
+function bmRenderTreesHtml(vm) {
+    return vm.forest.trees.map((tree) => `<div class="bm-tree" data-root="${escapeHtml(tree.rootId)}">`
+        + `<svg class="bm-svg"></svg>`
+        + bmRenderBranchHtml(tree.rootId, 0, vm, new Set())
+        + `</div>`).join('');
+}
+
+function bmDrawTreeArrows(container, vm) {
+    if (!container || !vm) return;
+    const ns = 'http://www.w3.org/2000/svg';
+    const styles = getComputedStyle(document.documentElement);
+    const cDefault = styles.getPropertyValue('--bm-edge-default').trim() || '#c9780a';
+    const cMe = styles.getPropertyValue('--bm-edge-me').trim() || '#0284c7';
+    const cHost = styles.getPropertyValue('--bm-edge-host').trim() || '#16a34a';
+    const cRelay = styles.getPropertyValue('--bm-edge-relay').trim() || '#7c3aed';
+
+    container.querySelectorAll('.bm-tree').forEach(treeEl => {
+        const svg = treeEl.querySelector(':scope > .bm-svg');
+        if (!svg) return;
+        const tRect = treeEl.getBoundingClientRect();
+        if (!tRect.width || !tRect.height) return;
+
+        svg.setAttribute('viewBox', `0 0 ${tRect.width} ${tRect.height}`);
+        svg.innerHTML = '';
+
+        const defs = document.createElementNS(ns, 'defs');
+        const makeMarker = (color) => {
+            const id = `bm-arr-${++bmSvgMarkerSeq}`;
+            const mk = document.createElementNS(ns, 'marker');
+            mk.setAttribute('id', id);
+            mk.setAttribute('viewBox', '0 0 10 10');
+            mk.setAttribute('refX', '8.2');
+            mk.setAttribute('refY', '5');
+            mk.setAttribute('markerWidth', '5.5');
+            mk.setAttribute('markerHeight', '5.5');
+            mk.setAttribute('orient', 'auto');
+            const p = document.createElementNS(ns, 'path');
+            p.setAttribute('d', 'M 0 1.4 L 9 5 L 0 8.6 z');
+            p.setAttribute('fill', color);
+            mk.appendChild(p);
+            defs.appendChild(mk);
+            return id;
+        };
+        const mDefault = makeMarker(cDefault);
+        const mMe = makeMarker(cMe);
+        const mHost = makeMarker(cHost);
+        const mRelay = makeMarker(cRelay);
+        svg.appendChild(defs);
+
+        const edges = [];
+        treeEl.querySelectorAll('.bm-branch').forEach(branch => {
+            const parentNode = branch.querySelector(':scope > .bm-node');
+            const childrenBox = branch.querySelector(':scope > .bm-children');
+            if (!parentNode || !childrenBox) return;
+
+            const pId = parentNode.dataset.nodeId;
+            const pRole = parentNode.dataset.role;
+            const pIsMe = parentNode.dataset.isMe === '1';
+            const pRect = parentNode.getBoundingClientRect();
+            const sx = pRect.right - tRect.left + 1;
+            const sy = pRect.top + pRect.height / 2 - tRect.top;
+
+            childrenBox.querySelectorAll(':scope > .bm-branch > .bm-node').forEach(childNode => {
+                const cId = childNode.dataset.nodeId;
+                const cIsMe = childNode.dataset.isMe === '1';
+                const cRect = childNode.getBoundingClientRect();
+                const ex = cRect.left - tRect.left - 2;
+                const ey = cRect.top + cRect.height / 2 - tRect.top;
+                const spanX = Math.max(10, ex - sx);
+                const dy = ey - sy;
+                let d;
+                if (Math.abs(dy) < 2) {
+                    d = `M ${sx} ${sy} L ${ex} ${ey}`;
+                } else {
+                    const midX = sx + Math.round(spanX * 0.42);
+                    const dir = dy > 0 ? 1 : -1;
+                    const r = Math.min(7, Math.abs(dy) / 2, Math.max(2, midX - sx - 1), Math.max(2, ex - midX - 6));
+                    d = `M ${sx} ${sy} L ${midX - r} ${sy} Q ${midX} ${sy} ${midX} ${sy + dir * r} L ${midX} ${ey - dir * r} Q ${midX} ${ey} ${midX + r} ${ey} L ${ex} ${ey}`;
+                }
+
+                let color = cDefault;
+                let marker = mDefault;
+                if (cIsMe) { color = cMe; marker = mMe; }
+                else if (pIsMe && pRole === 'root') { color = cHost; marker = mHost; }
+                else if (pRole === 'relay') { color = cRelay; marker = mRelay; }
+
+                const g = document.createElementNS(ns, 'g');
+                g.setAttribute('class', 'bm-edge-group');
+                g.dataset.from = pId;
+                g.dataset.to = cId;
+
+                const base = document.createElementNS(ns, 'path');
+                base.setAttribute('d', d);
+                base.setAttribute('class', 'bm-edge-base');
+                base.setAttribute('stroke', color);
+
+                const flow = document.createElementNS(ns, 'path');
+                flow.setAttribute('d', d);
+                flow.setAttribute('class', 'bm-edge-flow');
+                flow.setAttribute('stroke', color);
+                flow.setAttribute('marker-end', `url(#${marker})`);
+
+                g.appendChild(base);
+                g.appendChild(flow);
+                svg.appendChild(g);
+                edges.push({ from: pId, to: cId, el: g });
+            });
+        });
+
+        const getLineage = (startId) => {
+            const set = new Set([startId]);
+            let cur = startId;
+            const upSeen = new Set([cur]);
+            while (vm.forest.parentOf.has(cur)) {
+                const p = vm.forest.parentOf.get(cur);
+                if (upSeen.has(p)) break;
+                upSeen.add(p);
+                set.add(p);
+                cur = p;
+            }
+            const down = (id) => {
+                (vm.forest.childrenOf.get(id) || []).forEach(k => {
+                    if (!set.has(k)) { set.add(k); down(k); }
+                });
+            };
+            down(startId);
+            return set;
+        };
+
+        treeEl.querySelectorAll('.bm-node').forEach(node => {
+            node.addEventListener('mouseenter', () => {
+                const lineage = getLineage(node.dataset.nodeId);
+                edges.forEach(e => {
+                    const hit = lineage.has(e.from) && lineage.has(e.to);
+                    e.el.classList.toggle('active', hit);
+                    e.el.classList.toggle('dim', !hit);
+                });
+                treeEl.querySelectorAll('.bm-node').forEach(n => {
+                    n.classList.toggle('highlighted', lineage.has(n.dataset.nodeId));
+                });
+            });
+            node.addEventListener('mouseleave', () => {
+                edges.forEach(e => e.el.classList.remove('active', 'dim'));
+                treeEl.querySelectorAll('.bm-node').forEach(n => n.classList.remove('highlighted'));
+            });
+        });
+    });
+}
+
+// 动态分配右侧栏垂直高度：
+// 1) 击杀动态有数据优先显示（0条收1行让出3条空位、1条显1条让出2条空位、2条显2条让出1条空位、3+条显3条）；
+// 2) 没有其他独立在线主播时自动隐藏空区块让出高度；
+// 3) 有多个其他独立在线主播且空间紧张时，优先保障「实时同步中」图谱高度，
+//    「其他在线主播」最多占前 2 条卡片高度并在内部滚动，绝不侵占图谱视野；图谱矮时剩余空间自动还给在线列表。
+function syncBroadcasterVerticalBudget() {
+    const sidebar = document.getElementById('broadcaster-sidebar');
+    const scrollArea = document.getElementById('broadcaster-scroll-area');
+    const mmCanvas = document.getElementById('broadcaster-mindmap-canvas');
+    const mmHead = document.getElementById('broadcaster-mindmap-head');
+    const listSection = document.querySelector('#broadcaster-sidebar .broadcaster-list-section');
+    const listHeading = listSection?.querySelector('.broadcaster-section-heading');
+    const listEl = document.getElementById('broadcaster-list');
+    const offlineWrap = document.getElementById('broadcaster-offline-wrap');
+    const feedSection = document.querySelector('#broadcaster-sidebar .rd-feed');
+    const feedList = document.getElementById('rd-feed-list');
+    const feedCount = document.getElementById('rd-feed-count');
+    if (!sidebar || !scrollArea || !feedSection) return;
+
+    const events = (typeof recentEvents !== 'undefined' && Array.isArray(recentEvents)) ? recentEvents : [];
+    const shownRows = Math.min(3, events.length);
+    const rowHeightFor = (rows) => (rows <= 0 ? 0 : rows * 30 + (rows - 1) * 5 + 2);
+
+    const isEmpty = events.length === 0;
+    feedSection.classList.toggle('is-empty', isEmpty);
+    feedSection.classList.remove('is-yielded');
+    if (feedList) {
+        feedList.style.setProperty('--bm-feed-max-height', `${rowHeightFor(shownRows)}px`);
+    }
+    if (feedCount) {
+        feedCount.textContent = isEmpty ? '暂无击杀记录' : `${events.length} 条`;
+    }
+
+    const hasGraph = !!(mmCanvas && !mmCanvas.hidden && mmCanvas.childElementCount > 0);
+    if (!hasGraph) {
+        if (mmCanvas) mmCanvas.style.setProperty('--bm-mm-max-height', '272px');
+        if (listEl) listEl.style.removeProperty('--bm-others-max-height');
+        return;
+    }
+
+    const sbH = sidebar.clientHeight;
+    const headerH = document.querySelector('#broadcaster-sidebar .broadcaster-sidebar-header')?.offsetHeight || 42;
+    const selfH = (document.getElementById('broadcaster-self')?.offsetHeight || 28) + 8;
+    const totalAvailable = sbH - headerH - selfH;
+    if (totalAvailable <= 120) return;
+
+    const mmHeadH = (mmHead?.offsetHeight || 20) + 6;
+    const hasVisibleOthers = !!(listSection && !listSection.hidden && listEl);
+    const othersHeadH = hasVisibleOthers ? ((listHeading?.offsetHeight || 18) + 6 + 10) : 0;
+    // 离线主播自然跟在内容最末尾，不再提前扣除固定预留高度
+    const scrollChrome = 22;
+    const feedHeaderCollapsedH = 32;
+    const feedFullExtraChrome = 12;
+    const feedTotalH = shownRows > 0
+        ? (feedHeaderCollapsedH + feedFullExtraChrome + rowHeightFor(shownRows))
+        : feedHeaderCollapsedH;
+
+    const combinedRoom = Math.max(
+        110,
+        Math.floor(totalAvailable - scrollChrome - mmHeadH - othersHeadH - feedTotalH)
+    );
+
+    // 测量图谱自然高度
+    const prevMmMax = mmCanvas.style.maxHeight;
+    mmCanvas.style.maxHeight = 'none';
+    const graphNaturalH = Math.ceil(mmCanvas.scrollHeight) + 2;
+    mmCanvas.style.maxHeight = prevMmMax;
+
+    if (!hasVisibleOthers) {
+        mmCanvas.style.setProperty('--bm-mm-max-height', `${combinedRoom}px`);
+        return;
+    }
+
+    // 测量其他在线主播列表自然高度与前 2 条卡片高度
+    const prevListMax = listEl.style.maxHeight;
+    listEl.style.maxHeight = 'none';
+    const listNaturalH = Math.ceil(listEl.scrollHeight);
+    const cards = Array.from(listEl.querySelectorAll(':scope > .bm-card'));
+    const twoCardsH = cards.length >= 2
+        ? Math.ceil(cards[0].offsetHeight + cards[1].offsetHeight + 5)
+        : (cards.length === 1 ? Math.ceil(cards[0].offsetHeight) : listNaturalH);
+    listEl.style.maxHeight = prevListMax;
+
+    if (graphNaturalH + listNaturalH <= combinedRoom) {
+        mmCanvas.style.setProperty('--bm-mm-max-height', `${combinedRoom}px`);
+        listEl.style.removeProperty('--bm-others-max-height');
+        return;
+    }
+
+    const baseOthersCap = Math.min(listNaturalH, twoCardsH);
+    const graphAlloc = Math.max(100, combinedRoom - baseOthersCap);
+    const actualGraphUsed = Math.min(graphNaturalH, graphAlloc);
+    const finalOthersCap = Math.max(baseOthersCap, combinedRoom - actualGraphUsed);
+
+    mmCanvas.style.setProperty('--bm-mm-max-height', `${graphAlloc}px`);
+    listEl.style.setProperty('--bm-others-max-height', `${finalOthersCap}px`);
+}
+
+function redrawBroadcasterMindmapArrows() {
+    if (!bmLastViewModel) return;
+    const mm = document.getElementById('broadcaster-mindmap-canvas');
+    if (mm && !mm.hidden) bmDrawTreeArrows(mm, bmLastViewModel);
+    const zoomOverlay = document.getElementById('broadcaster-zoom-overlay');
+    const zc = document.getElementById('broadcaster-zoom-canvas');
+    if (zoomOverlay?.classList.contains('open') && zc) bmDrawTreeArrows(zc, bmLastViewModel);
+}
+
+function bmCenterViewportOnSelfPair(canvas, vm, smooth = false) {
+    if (!canvas || !vm || !vm.selfId) return;
+    const meNode = canvas.querySelector(`.bm-node[data-node-id="${CSS.escape(vm.selfId)}"]`);
+    if (!meNode) {
+        if (smooth) canvas.scrollTo({ left: 0, top: 0, behavior: 'smooth' });
+        else { canvas.scrollLeft = 0; canvas.scrollTop = 0; }
+        return;
+    }
+    const parentId = vm.forest.parentOf.get(vm.selfId);
+    const pairNode = parentId ? canvas.querySelector(`.bm-node[data-node-id="${CSS.escape(parentId)}"]`) : null;
+    const cRect = canvas.getBoundingClientRect();
+    const mRect = meNode.getBoundingClientRect();
+    let minLeft = mRect.left - cRect.left + canvas.scrollLeft;
+    let maxRight = mRect.right - cRect.left + canvas.scrollLeft;
+    if (pairNode) {
+        const pRect = pairNode.getBoundingClientRect();
+        minLeft = Math.min(minLeft, pRect.left - cRect.left + canvas.scrollLeft);
+        maxRight = Math.max(maxRight, pRect.right - cRect.left + canvas.scrollLeft);
+    }
+    const pairCenter = (minLeft + maxRight) / 2;
+    const targetLeft = Math.max(0, Math.round(pairCenter - canvas.clientWidth / 2));
+    if (smooth) canvas.scrollTo({ left: targetLeft, top: 0, behavior: 'smooth' });
+    else { canvas.scrollLeft = targetLeft; canvas.scrollTop = 0; }
+}
+
+function bmBindDragScroll(canvas) {
+    if (!canvas || canvas.dataset.bmDragBound === '1') return;
+    canvas.dataset.bmDragBound = '1';
+    let down = false;
+    let startX = 0;
+    let startY = 0;
+    let startLeft = 0;
+    let startTop = 0;
+    let dragged = false;
+    canvas.addEventListener('mousedown', e => {
+        if (e.button !== 0 || e.target.closest('button')) return;
+        down = true;
+        dragged = false;
+        startX = e.pageX;
+        startY = e.pageY;
+        startLeft = canvas.scrollLeft;
+        startTop = canvas.scrollTop;
+        canvas.classList.add('dragging');
+    });
+    window.addEventListener('mousemove', e => {
+        if (!down) return;
+        const dx = e.pageX - startX;
+        const dy = e.pageY - startY;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragged = true;
+        canvas.scrollLeft = startLeft - dx;
+        canvas.scrollTop = startTop - dy;
+    });
+    window.addEventListener('mouseup', () => {
+        if (!down) return;
+        down = false;
+        canvas.classList.remove('dragging');
+        if (dragged) {
+            canvas.dataset.bmJustDragged = '1';
+            setTimeout(() => { delete canvas.dataset.bmJustDragged; }, 80);
+        }
+    });
+}
+
+function showBroadcasterHoverPopover(anchorEl, deviceId) {
+    const pop = document.getElementById('broadcaster-hover-popover');
+    const vm = bmLastViewModel;
+    if (!pop || !vm) return;
+    const info = vm.nodeMap.get(deviceId);
+    if (!info) return;
+
+    const upstream = bmTraceUpstreamNames(deviceId, vm);
+    const children = (vm.forest.childrenOf.get(deviceId) || []).map(cid => {
+        const c = vm.nodeMap.get(cid);
+        return c ? (c.isSelf ? `我（${c.name}）` : c.name) : cid;
+    });
+    const relSummary = cloudRelationSummary(deviceId);
+    const peerRelSummary = info.dualPeerDeviceId ? cloudRelationSummary(info.dualPeerDeviceId) : null;
+    const syncedBySet = new Set([...(relSummary.syncedBy || []), ...(peerRelSummary?.syncedBy || [])]);
+    const syncedTargetsSet = new Set([...(relSummary.syncedTargets || []), ...(peerRelSummary?.syncedTargets || [])]);
+
+    let rows = '';
+    const mainVerPart = info.ver ? `（${info.ver}）` : '';
+    rows += `<div class="bm-hp-row"><span class="bm-hp-k">主节点全名</span><span class="bm-hp-v">${escapeHtml(info.name + mainVerPart)}</span></div>`;
+    if (info.dualPeer) {
+        const peerVerPart = info.dualPeerVer ? `（${info.dualPeerVer}）` : '';
+        rows += `<div class="bm-hp-row"><span class="bm-hp-k">双机协同端</span><span class="bm-hp-v dual">${escapeHtml(info.dualPeer + peerVerPart)}</span></div>`;
+        rows += `<div class="bm-hp-row"><span class="bm-hp-k">协同状态</span><span class="bm-hp-v dual">局域网双机同步中</span></div>`;
+    }
+    const updateStatusText = info.online
+        ? (info.hasSnapshot ? `在线 · ${info.updatedAtText}` : '在线 · 暂无比赛快照')
+        : `${info.offlineText || '离线'} · ${info.updatedAtText}`;
+    rows += `<div class="bm-hp-row"><span class="bm-hp-k">数据更新</span><span class="bm-hp-v">${escapeHtml(updateStatusText)}</span></div>`;
+
+    if (upstream.length || children.length || syncedBySet.size || syncedTargetsSet.size) {
+        rows += `<div class="bm-hp-div"></div>`;
+        if (upstream.length) {
+            rows += `<div class="bm-hp-row"><span class="bm-hp-k">上游来源</span><span class="bm-hp-v follow">${escapeHtml(upstream.join(' → '))}</span></div>`;
+        }
+        if (children.length) {
+            rows += `<div class="bm-hp-row"><span class="bm-hp-k">向下推送</span><span class="bm-hp-v relay">${escapeHtml(children.join('、'))}</span></div>`;
+        }
+        if (syncedBySet.size) {
+            rows += `<div class="bm-hp-row"><span class="bm-hp-k">历史同步</span><span class="bm-hp-v">${escapeHtml(`曾被 ${[...syncedBySet].join('、')} 同步`)}</span></div>`;
+        }
+        if (syncedTargetsSet.size) {
+            rows += `<div class="bm-hp-row"><span class="bm-hp-k">同步记录</span><span class="bm-hp-v">${escapeHtml(`同步过 ${[...syncedTargetsSet].join('、')}`)}</span></div>`;
+        }
+    }
+
+    const footText = info.isSelf
+        ? '当前本机客户端节点'
+        : (info.hasSnapshot ? '点击打开比赛数据预览与同步操作' : '该主播当前暂无可预览快照');
+
+    pop.innerHTML = `<div class="bm-hp-head">`
+        + `<span class="bm-hp-title">${escapeHtml(info.isSelf ? `本机 · ${info.name}` : info.name)}</span>`
+        + `<span class="bm-hp-status${info.online ? '' : ' offline'}">${info.online ? '在线' : '离线'}</span>`
+        + `</div>${rows}<div class="bm-hp-foot">${escapeHtml(footText)}</div>`;
+
+    const rect = anchorEl.getBoundingClientRect();
+    pop.classList.add('show');
+    pop.setAttribute('aria-hidden', 'false');
+    const popW = pop.offsetWidth || 256;
+    const popH = pop.offsetHeight || 140;
+    let left = rect.left - popW - 10;
+    if (left < 10) left = Math.min(window.innerWidth - popW - 10, rect.right + 10);
+    let top = rect.top + rect.height / 2 - popH / 2;
+    top = Math.max(10, Math.min(window.innerHeight - popH - 10, top));
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+}
+
+function hideBroadcasterHoverPopover() {
+    const pop = document.getElementById('broadcaster-hover-popover');
+    if (pop) {
+        pop.classList.remove('show');
+        pop.setAttribute('aria-hidden', 'true');
+    }
+}
+
+function bmRenderCardHtml(node) {
+    const isDual = !!node.dualPeer;
+    const firstChar = Array.from(node.name || '?')[0] || '?';
+    const avBg = bmAvatarColor(node.name, node.online);
+    const summary = cloudRelationSummary(node.id);
+    const syncedBy = summary.syncedBy || [];
+    const subText = node.hasSnapshot
+        ? `${node.online ? '在线' : node.offlineText} · 更新 ${node.updatedAtText}`
+        : `${node.online ? '在线' : node.offlineText} · 暂无比赛快照`;
+    const peerVer = node.dualPeerVer || node.ver;
+
+    return `<button type="button" class="broadcaster-card bm-card ${node.online ? 'online' : 'offline'}${isDual ? ' is-dual' : ''}${node.hasSnapshot ? '' : ' is-no-snapshot'}"`
+        + ` data-device-id="${escapeHtml(node.id)}" data-bm-preview="${escapeHtml(node.id)}"${node.hasSnapshot ? '' : ' aria-disabled="true"'}>`
+        + `<span class="bm-avatar${node.online ? '' : ' offline'}${isDual ? ' dual' : ''}" style="background:${avBg}">`
+        + `${escapeHtml(firstChar)}<span class="bm-avatar-dot"></span>`
+        + `</span>`
+        + `<span class="bm-card-main">`
+        + `<span class="bm-card-row">`
+        + `<span class="bm-card-name">${escapeHtml(node.name)}</span>`
+        + (node.ver ? `<span class="bm-ver-badge">${escapeHtml(node.ver)}</span>` : '')
+        + `</span>`
+        + (isDual
+            ? `<span class="bm-card-row">`
+              + `<span class="bm-card-name peer-line">${escapeHtml(node.dualPeer)}</span>`
+              + (peerVer ? `<span class="bm-ver-badge">${escapeHtml(peerVer)}</span>` : '')
+              + `</span>`
+            : '')
+        + `<span class="bm-card-sub">${escapeHtml(subText)}</span>`
+        + (syncedBy.length ? `<span class="bm-hist-chip">↻ 曾被 ${escapeHtml(syncedBy.join('、'))} 同步</span>` : '')
+        + `</span>`
+        + `<span class="bm-card-side">`
+        + (isDual ? `<span class="bm-dual-badge">双机同步中</span>` : '')
+        + `<span class="bm-card-preview">${node.hasSnapshot ? '预览 ›' : '无数据'}</span>`
+        + `</span>`
+        + `</button>`;
+}
+
+function bmBindNodeInteractions(container) {
+    if (!container) return;
+    container.querySelectorAll('[data-bm-preview]').forEach(el => {
+        el.addEventListener('mouseenter', () => {
+            showBroadcasterHoverPopover(el, el.dataset.bmPreview || '');
+        });
+        el.addEventListener('mouseleave', hideBroadcasterHoverPopover);
+    });
+    container.querySelectorAll('[data-bm-stop]').forEach(btn => {
+        btn.addEventListener('click', e => {
+            e.stopPropagation();
+            hideBroadcasterHoverPopover();
+            window.chrome?.webview?.postMessage({ action: 'cmd_cloud_realtime_stop' });
+        });
+    });
+    container.querySelectorAll('.bm-node[data-bm-preview]').forEach(node => {
+        node.addEventListener('click', e => {
+            if (e.target.closest('[data-bm-stop]')) return;
+            const canvas = node.closest('.bm-mindmap-canvas');
+            if (canvas?.dataset.bmJustDragged === '1') return;
+            const id = node.dataset.bmPreview || '';
+            if (!id || node.dataset.isMe === '1') return;
+            hideBroadcasterHoverPopover();
+            closeBroadcasterZoomModal();
+            openBroadcasterPreview(id);
+        });
+    });
+}
+
+function openBroadcasterZoomModal() {
+    const overlay = document.getElementById('broadcaster-zoom-overlay');
+    const canvas = document.getElementById('broadcaster-zoom-canvas');
+    if (!overlay || !canvas || !bmLastViewModel) return;
+    hideBroadcasterHoverPopover();
+    canvas.innerHTML = bmLastViewModel.forest.trees.length
+        ? bmRenderTreesHtml(bmLastViewModel)
+        : '<div class="broadcaster-list-empty">当前暂无实时同步关系</div>';
+    bmBindDragScroll(canvas);
+    bmBindNodeInteractions(canvas);
+    overlay.classList.add('open');
+    overlay.setAttribute('aria-hidden', 'false');
+    requestAnimationFrame(() => bmDrawTreeArrows(canvas, bmLastViewModel));
+}
+
+function closeBroadcasterZoomModal() {
+    const overlay = document.getElementById('broadcaster-zoom-overlay');
+    if (!overlay) return;
+    overlay.classList.remove('open');
+    overlay.setAttribute('aria-hidden', 'true');
+    hideBroadcasterHoverPopover();
 }
 
 function renderBroadcasterSidebar() {
@@ -3826,7 +4579,7 @@ function renderBroadcasterSidebar() {
             (state.connecting || state.reconnecting ? 'working' : 'offline');
         status.textContent = state.connected ? '云端已连接' :
             (state.connecting || state.reconnecting ? '正在连接云端' :
-                (state.lastError || '云端离线，本地功能不受影响'));
+                (state.lastError || '云端离线'));
         status.title = state.lastError || status.textContent;
     }
 
@@ -3834,7 +4587,6 @@ function renderBroadcasterSidebar() {
     if (input && document.activeElement !== input) input.value = state.broadcasterName || '';
     const save = document.getElementById('btn-cloud-rename-broadcaster');
     if (save) {
-        // 尚未加入云端主播池（首次填写名称）时按钮叫「连接」，加入后才是「保存」改名
         const firstJoin = !state.unifiedPool?.joined;
         save.disabled = state.renaming || state.joining || state.registering;
         const label = firstJoin
@@ -3845,56 +4597,16 @@ function renderBroadcasterSidebar() {
         if (save.title !== title) save.title = title;
     }
 
-    const selfId = String(state.unifiedPool?.deviceId || '');
-    const members = sortBroadcasterDirectory((state.broadcasters || []).filter(member =>
-        String(member?.deviceId || '') !== selfId));
-    const onlineCount = members.filter(member => member?.online === true).length;
-    const offlineCount = members.length - onlineCount;
-    const list = document.getElementById('broadcaster-list');
-    if (list) {
-        if (!members.length) {
-            const emptyText = state.connected
-                ? '12 小时内暂无其他主播'
-                : '连接云端后显示主播列表';
-            const existingEmpty = list.childElementCount === 1 ? list.querySelector(':scope > .broadcaster-list-empty') : null;
-            if (existingEmpty) {
-                setTextIfChanged(existingEmpty, emptyText);
-            } else {
-                const empty = document.createElement('div');
-                empty.className = 'broadcaster-list-empty';
-                empty.textContent = emptyText;
-                list.replaceChildren(empty);
-            }
-        } else {
-            // 按 deviceId 复用已有卡片，只在顺序变化时移动节点，避免整表重建造成闪烁
-            const existing = new Map();
-            list.querySelectorAll(':scope > .broadcaster-card').forEach(card => existing.set(card.dataset.deviceId || '', card));
-            list.querySelectorAll(':scope > :not(.broadcaster-card)').forEach(node => node.remove());
-            let cursor = list.firstElementChild;
-            members.forEach(member => {
-                const id = String(member?.deviceId || '');
-                let card = existing.get(id);
-                if (card) {
-                    existing.delete(id);
-                    updateBroadcasterCard(card, member);
-                } else {
-                    card = buildBroadcasterCard(member);
-                }
-                if (card === cursor) {
-                    cursor = cursor.nextElementSibling;
-                } else {
-                    list.insertBefore(card, cursor);
-                }
-            });
-            existing.forEach(card => card.remove());
-        }
-    }
+    const vm = buildBroadcasterViewModel(state);
+    bmLastViewModel = vm;
+    syncBroadcasterSidebarWidthForDepth(vm.forest.maxDepth);
+
     const listCount = document.getElementById('broadcaster-list-count');
-    if (listCount) listCount.textContent = `${onlineCount} 在线 · ${offlineCount} 离线`;
+    if (listCount) setTextIfChanged(listCount, `${vm.totalOnlineCount} 在线 · ${vm.totalOfflineCount} 离线`);
 
     const selfSummary = document.getElementById('broadcaster-relation-summary');
     if (selfSummary) {
-        const relation = cloudRelationSummary(selfId);
+        const relation = cloudRelationSummary(vm.selfId);
         const lines = [];
         if (relation.syncedBy.length) lines.push(`被 ${relation.syncedBy.join('、')} 同步过`);
         if (relation.syncedTargets.length) lines.push(`同步过 ${relation.syncedTargets.join('、')}`);
@@ -3902,6 +4614,142 @@ function renderBroadcasterSidebar() {
         if (relation.realtimeTargets.length) lines.push(`正在实时同步 ${relation.realtimeTargets.join('、')}`);
         selfSummary.textContent = lines.join(' · ') || (state.connected ? '本机暂无同步关系' : '同步关系将在连接后显示');
     }
+
+    // 计算数据指纹，无实质变更时跳过 DOM 重建，避免闪烁或打断滚动/悬停
+    const sigPayload = {
+        c: vm.connected,
+        s: vm.selfId,
+        sn: vm.selfName,
+        oe: bmOfflineExpanded,
+        trees: vm.forest.trees.map(t => [t.rootId, t.count, t.depth]),
+        edges: [...vm.forest.parentOf.entries()],
+        nodes: [...vm.nodeMap.values()].map(n => [
+            n.id, n.name, n.ver, n.online, n.hasSnapshot, n.updatedAtText, n.offlineText,
+            n.dualPeer, n.dualPeerVer, (cloudRelationSummary(n.id).syncedBy || []).join(',')
+        ]),
+    };
+    const nextSignature = JSON.stringify(sigPayload);
+    if (nextSignature === bmLastRenderSignature) return;
+    bmLastRenderSignature = nextSignature;
+
+    hideBroadcasterHoverPopover();
+
+    // 1. 实时同步思维导图区
+    const mmTitle = document.getElementById('broadcaster-mindmap-title');
+    const mmCanvas = document.getElementById('broadcaster-mindmap-canvas');
+    const mmEmpty = document.getElementById('broadcaster-mindmap-empty');
+    const btnFocus = document.getElementById('btn-broadcaster-focus-me');
+    const btnZoom = document.getElementById('btn-broadcaster-zoom');
+    const hasGraph = vm.forest.trees.length > 0;
+
+    if (mmTitle) {
+        mmTitle.classList.toggle('is-live', hasGraph);
+        if (hasGraph) {
+            const metaText = `${vm.forest.trees.length}组 · ${vm.forest.allNodes.size}人${vm.forest.maxDepth > 2 ? ` · ${vm.forest.maxDepth}级` : ''}`;
+            mmTitle.innerHTML = `<span class="bm-live-dot" aria-hidden="true"></span><span>实时同步中</span><span class="bm-sec-count">${escapeHtml(metaText)}</span>`;
+        } else {
+            mmTitle.textContent = '实时同步关系';
+        }
+    }
+    if (btnFocus) {
+        btnFocus.hidden = !(hasGraph && vm.selfId && vm.forest.allNodes.has(vm.selfId) && (vm.forest.maxDepth > 3 || vm.forest.trees.length > 1));
+    }
+    if (btnZoom) btnZoom.hidden = !hasGraph;
+    if (mmEmpty) mmEmpty.hidden = hasGraph;
+    if (mmCanvas) {
+        mmCanvas.hidden = !hasGraph;
+        if (hasGraph) {
+            mmCanvas.innerHTML = bmRenderTreesHtml(vm);
+            bmBindDragScroll(mmCanvas);
+            bmBindNodeInteractions(mmCanvas);
+            const focusPairKey = `${vm.selfId}:${vm.forest.parentOf.get(vm.selfId) || ''}`;
+            const shouldCenter = focusPairKey !== bmLastFocusPairKey;
+            bmLastFocusPairKey = focusPairKey;
+            requestAnimationFrame(() => {
+                bmDrawTreeArrows(mmCanvas, vm);
+                if (shouldCenter) bmCenterViewportOnSelfPair(mmCanvas, vm, false);
+                else mmCanvas.scrollTop = 0;
+                syncBroadcasterVerticalBudget();
+            });
+        } else {
+            mmCanvas.innerHTML = '';
+            bmLastFocusPairKey = '';
+        }
+    }
+
+    // 若全景弹窗处于打开状态，同步更新
+    const zoomOverlay = document.getElementById('broadcaster-zoom-overlay');
+    const zoomCanvas = document.getElementById('broadcaster-zoom-canvas');
+    if (zoomOverlay?.classList.contains('open') && zoomCanvas) {
+        zoomCanvas.innerHTML = hasGraph
+            ? bmRenderTreesHtml(vm)
+            : '<div class="broadcaster-list-empty">当前暂无实时同步关系</div>';
+        bmBindDragScroll(zoomCanvas);
+        bmBindNodeInteractions(zoomCanvas);
+        requestAnimationFrame(() => bmDrawTreeArrows(zoomCanvas, vm));
+    }
+
+    // 2. 其他在线主播列表（有同步图谱且无其他独立在线主播时自动隐藏，让出高度）
+    const scrollArea = document.getElementById('broadcaster-scroll-area');
+    const listSection = document.querySelector('#broadcaster-sidebar .broadcaster-list-section');
+    const hideEmptyOtherSection = hasGraph && vm.onlineOthers.length === 0;
+    if (listSection) listSection.hidden = hideEmptyOtherSection;
+
+    const listTitle = document.getElementById('broadcaster-list-title');
+    if (listTitle) setTextIfChanged(listTitle, hasGraph ? '其他在线主播' : '在线主播');
+
+    // 先把离线折叠条暂移出 list，避免 list.innerHTML 清空时把它删掉
+    const offlineWrap = document.getElementById('broadcaster-offline-wrap');
+    if (offlineWrap && scrollArea && offlineWrap.parentElement !== scrollArea) {
+        scrollArea.appendChild(offlineWrap);
+    }
+
+    const list = document.getElementById('broadcaster-list');
+    if (list) {
+        if (hideEmptyOtherSection) {
+            list.innerHTML = '';
+        } else if (!vm.onlineOthers.length) {
+            const emptyText = !vm.connected
+                ? '连接云端后显示主播列表'
+                : (vm.offlineOthers.length ? '当前无在线主播（可展开下方离线主播）' : '暂无其他在线主播');
+            list.innerHTML = `<div class="broadcaster-list-empty">${escapeHtml(emptyText)}</div>`;
+        } else {
+            list.innerHTML = vm.onlineOthers.map(bmRenderCardHtml).join('');
+            bmBindNodeInteractions(list);
+        }
+    }
+
+    // 3. 离线主播（默认不显示，点击展开才渲染卡片；有在线列表时自然跟在列表最末尾，不占固定预留高度）
+    const offlineToggle = document.getElementById('btn-broadcaster-offline-toggle');
+    const offlineLabel = document.getElementById('broadcaster-offline-label');
+    const offlineArrow = document.getElementById('broadcaster-offline-arrow');
+    const offlineList = document.getElementById('broadcaster-offline-list');
+    if (offlineWrap && offlineList) {
+        if (!vm.offlineOthers.length) {
+            offlineWrap.hidden = true;
+            offlineList.hidden = true;
+            offlineList.innerHTML = '';
+        } else {
+            offlineWrap.hidden = false;
+            if (!hideEmptyOtherSection && list) {
+                list.appendChild(offlineWrap);
+            } else if (scrollArea) {
+                scrollArea.appendChild(offlineWrap);
+            }
+            if (offlineLabel) setTextIfChanged(offlineLabel, `离线主播（${vm.offlineOthers.length} 位 · 保留 24 小时快照）`);
+            if (offlineArrow) setTextIfChanged(offlineArrow, bmOfflineExpanded ? '收起 ▲' : '展开 ▼');
+            if (offlineToggle) offlineToggle.setAttribute('aria-expanded', bmOfflineExpanded ? 'true' : 'false');
+            offlineList.hidden = !bmOfflineExpanded;
+            if (bmOfflineExpanded) {
+                offlineList.innerHTML = vm.offlineOthers.map(bmRenderCardHtml).join('');
+                bmBindNodeInteractions(offlineList);
+            } else {
+                offlineList.innerHTML = '';
+            }
+        }
+    }
+
+    requestAnimationFrame(() => syncBroadcasterVerticalBudget());
 }
 
 function isBroadcasterPreviewOpen() {
@@ -4599,6 +5447,8 @@ function createDefaultKeyMappingSettings() {
             clientPairCode: '',
             serverId: '',
             remoteDeviceName: '',
+            remoteCloudDeviceId: '',
+            remoteClientVersion: '',
             localAddresses: [],
             servers: [],
             teamSyncPending: false,
@@ -8105,9 +8955,38 @@ document.getElementById('btn-cloud-refresh-broadcasters')?.addEventListener('cli
     window.chrome?.webview?.postMessage({ action: 'cmd_cloud_refresh_broadcasters' });
 });
 document.getElementById('broadcaster-sidebar')?.addEventListener('click', event => {
+    if (event.target.closest('[data-bm-stop]')) return;
     const card = event.target.closest('.broadcaster-card');
-    if (!card || card.disabled) return;
+    if (!card || card.disabled || card.classList.contains('is-no-snapshot')) return;
+    hideBroadcasterHoverPopover();
     openBroadcasterPreview(card.dataset.deviceId || '');
+});
+document.getElementById('btn-broadcaster-offline-toggle')?.addEventListener('click', () => {
+    bmOfflineExpanded = !bmOfflineExpanded;
+    bmLastRenderSignature = '';
+    renderBroadcasterSidebar();
+});
+document.getElementById('btn-broadcaster-focus-me')?.addEventListener('click', () => {
+    const mm = document.getElementById('broadcaster-mindmap-canvas');
+    if (mm && bmLastViewModel) bmCenterViewportOnSelfPair(mm, bmLastViewModel, true);
+});
+document.getElementById('btn-broadcaster-zoom')?.addEventListener('click', openBroadcasterZoomModal);
+document.getElementById('btn-broadcaster-zoom-close')?.addEventListener('click', closeBroadcasterZoomModal);
+document.getElementById('broadcaster-zoom-overlay')?.addEventListener('click', event => {
+    if (event.target?.id === 'broadcaster-zoom-overlay') closeBroadcasterZoomModal();
+});
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && document.getElementById('broadcaster-zoom-overlay')?.classList.contains('open')) {
+        closeBroadcasterZoomModal();
+    }
+});
+window.addEventListener('resize', () => {
+    if (bmLastViewModel) {
+        requestAnimationFrame(() => {
+            redrawBroadcasterMindmapArrows();
+            syncBroadcasterVerticalBudget();
+        });
+    }
 });
 document.getElementById('btn-cloud-rename-broadcaster')?.addEventListener('click', () => {
     const input = document.getElementById('cloud-broadcaster-name-input');
@@ -9351,16 +10230,19 @@ setTimeout(() => scheduleLayoutFit(true, 'startup-300ms'), 300);
     function rdUpdateFeed() {
         const list = document.getElementById('rd-feed-list');
         if (!list) return;
+        const feedSection = list.closest('.rd-feed');
         const events = (typeof recentEvents !== 'undefined' && Array.isArray(recentEvents)) ? recentEvents : [];
         const top = events.slice(0, 60);
         const count = document.getElementById('rd-feed-count');
-        if (count) count.textContent = events.length ? `${events.length} 条` : '';
+        if (count) count.textContent = events.length ? `${events.length} 条` : '暂无击杀记录';
+        if (feedSection) feedSection.classList.toggle('is-empty', top.length === 0);
         const signature = JSON.stringify(top.map(ev => [ev.id, ev.killer, ev.dead, ev.undone, ev.time])) + '|' +
             Array.from(document.querySelectorAll('.name-input')).map(i => i.value).join(',');
         if (signature === rdLastFeedSignature) return;
         rdLastFeedSignature = signature;
         if (!top.length) {
             list.innerHTML = '<div class="rd-feed-empty">暂无击杀记录</div>';
+            if (typeof syncBroadcasterVerticalBudget === 'function') syncBroadcasterVerticalBudget();
             return;
         }
         list.innerHTML = top.map(ev => {
@@ -9376,6 +10258,7 @@ setTimeout(() => scheduleLayoutFit(true, 'startup-300ms'), 300);
                 + `<span class="rd-feed-name${ds ? ` rd-side-${ds}` : ''}" title="${rdText(dead)}">${rdText(dead)}</span>`
                 + '</div>';
         }).join('');
+        if (typeof syncBroadcasterVerticalBudget === 'function') syncBroadcasterVerticalBudget();
     }
 
     // ---------- 状态栏 / 主播头像 / 对比度 ----------
@@ -9440,7 +10323,7 @@ setTimeout(() => scheduleLayoutFit(true, 'startup-300ms'), 300);
     }
 
     function rdUpdateAvatars() {
-        document.querySelectorAll('#broadcaster-list .broadcaster-card').forEach(card => {
+        document.querySelectorAll('#broadcaster-list .broadcaster-card:not(.bm-card)').forEach(card => {
             const name = card.querySelector('.broadcaster-card-name')?.textContent.trim() || '?';
             const first = Array.from(name)[0] || '?';
             let av = card.querySelector(':scope > .rd-av');

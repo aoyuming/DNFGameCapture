@@ -2,7 +2,7 @@
 
 > 本文档随每次重要 Git 提交同步更新，专门记录代码里看不出来或极易踩坑的环境约定、架构约束与近期改动，方便下一位 AI 快速接手，不走回头路。
 >
-> **最后更新**：2026-12-17（当前客户端版本：v6.1.2 / 分支 `codex/editable-seat-label-txt-prefix`）
+> **最后更新**：2026-12-18（当前客户端版本：v6.1.2 / 分支 `codex/editable-seat-label-txt-prefix`）
 
 ---
 
@@ -117,11 +117,23 @@
 - **客户端密钥弹窗**：
   - `DNFGameCaptureDlg.cpp` 维护线程安全内存缓存 `DnfGetCachedLocalLicenseKey()`（写入/读取时更新，避免状态推送频繁读盘），通过本地 WebView `sync_state.authKey` 下发；
   - 点击右上角授权状态胶囊自动回填当前卡密但默认 `type="password"` 掩码隐藏（防直播误露），点右侧「显示/隐藏」才切明文（CSS 已隐藏 Edge 默认 `::-ms-reveal` 防重影）。
+- **客户端右侧主播栏（2026-12-18 重做红线）**：
+  - **正式用语**：界面文案统一使用「实时同步中 / 级联同步 / 主源 / 中转 / 跟随 / 双机同步中」，禁止使用「套娃」等口语；
+  - **视觉焦点**：仅 `● 实时同步中`（红色加粗 + 呼吸点 + 无边框柔红计数胶囊）作唯一强焦点；`其他在线主播` 与 `击杀动态` 用 `11.5px` 柔和灰 + `2.5×11px` 细竖条，不加粗、不加黑轮廓、不加圆点；多主源组间仅用虚线分隔，不显示每组上方冗余「同步组 X」标签；
+  - **双机合并**：局域网双机协同的两台机器在图谱和列表中均合并为同一节点/同一卡片（一行一名字 + 两行均带版本号），切勿再加回占用顶部空间的独立双机状态卡；
+  - **动态外窗扩宽（绝不压缩左侧比分板）**：0~1 级侧栏 `280px`（`+0`）、2 级 `312px`（`+32`）、3 级及以上封顶 `428px`（`+148`），经 `cmd_set_broadcaster_sidebar_extra_width` → `CWebScoreDlg::SetBroadcasterSidebarExtraWidth`（上限夹紧 `160px`）等量扩宽主窗口；
+  - **垂直高度预算（`syncBroadcasterVerticalBudget`）**：图谱紧贴自身内容高度（不拉出空点阵）；无其他独立在线主播时隐藏空区块让高度；多在线主播与图谱并存且紧张时优先保障图谱，「其他在线主播」按前 2 条卡片实测高度封顶并内部滚动；「离线主播」默认折叠且自然跟在列表最末尾（`.bm-offline-list` 必须保持 `overflow: visible; max-height: none`，避免在 `#broadcaster-list` 内形成嵌套滚动卡死滚轮）；「击杀动态」**有数据优先显示**（0 条收 1 行让 3 条空位、1 条显 1 条让 2 条空位、2 条显 2 条让 1 条空位、3+ 条显 3 条滚动，绝不可把已有击杀隐藏折叠）。
 - **Git 清洁约定**：用户明确要求 Git 只保留源码、脚本和文档，**不要提交**二进制 `.exe`、`.sqlite`、临时文件或 `design/` 预览图。
 
 ---
 
 ## 4. 近期提交核心变更与验证摘要
+
+- **客户端右侧主播栏思维导图重构 + 局域网双机云端广播 + 动态扩宽（2026-12-18）**：
+  - **服务端**（`cloud-match-server/src/unified.ts`、`socket.ts`）：新增向下兼容的无 ACK 事件 `client:lan_peer`（60 次/分窗口限流 + 变化去重），在 `buildUnifiedDirectory` 为在线主播附带 `lanPeer`（若对端同在线则自动补齐实时主播名与版本号，断线自动清空）。
+  - **客户端 C++**（`KeyMappingLanService.{h,cpp}`、`CloudMatchClient.{h,cpp}`、`WebScoreDlg.{h,cpp}`、`DNFGameCaptureDlg.cpp`）：局域网双机握手（`hello`/`accepted`）额外交换可选 `cloudDeviceId` 与 `clientVersion` 并通过 `SetLanPeerStatus` 上报云端；新增 `SetBroadcasterSidebarExtraWidth` 接入 `GetReferenceClientWidth()`，按同步级数动态扩宽主窗口且不压缩左侧比分板。
+  - **前端**（`web前端/{index.html, main.js, style.css}`，`WEB_LAYOUT_VERSION = 20261218-6.1.2-22`）：重做多主源多级级联思维导图（圆角正交树干分叉箭线、流动动画、自适应节点宽、悬停血缘高亮与详情浮层、`定位`/`全景图` 弹窗）、双机成对合并卡片、离线默认折叠无嵌套滚动、以及图谱优先 + 击杀有数据优先的动态垂直预算；覆盖全部 5 套主题，并同步至 `x64\Release\web前端\`。
+  - **验证与部署**：服务端 `npm run build`、4 套后台 JS `new Function` 语法检查与 `client:lan_peer` Socket.IO 集成测试全通过，已部署至 `47.109.149.111`（备份 `/var/backups/dnf-cloud-match/upgrade-20261217T175258Z-L8d4HT`，线上 `socket.js`/`unified.js` SHA256 与本地一致，`18880/18881` 健康检查通过）；Release x64 EXE 编译通过，纯正式前端无头 Edge 端到端与 0/1/2/5 条击杀 + 多在线主播垂直预算测试全通过。
 
 - **管理后台重点信息强调色（2026-12-17，仅 UI）**：
   - 在 `admin-d2-theme.ts` 的 `D2_ADMIN_CSS` 新增「D2 重点信息层级」：实体名称/表格标题/选中态用深蓝 `#0958d9`（激活 `#003eb3`），版本标签用紫 `#531dab`（`#f9f0ff` 底、`#d3adf7` 边），页面/区块标题用深墨蓝 `#0b2e59`，无语义色的关键 KPI 数字用 `#0958d9`，首页四入口标题跟随金/蓝/绿/紫模块色；覆盖主播管理、密钥管理、公共库、声音、首页与 TTS 页。

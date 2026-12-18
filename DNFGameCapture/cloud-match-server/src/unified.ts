@@ -5,6 +5,14 @@ import { broadcasterNameSchema } from './schemas.js';
 
 export const BROADCASTER_RETENTION_SECONDS = 24 * 60 * 60;
 
+export interface LanPeerInfo {
+  connected: boolean;
+  role: 'server' | 'client';
+  peerName: string;
+  peerDeviceId: string | null;
+  peerVersion: string | null;
+}
+
 export interface UnifiedBroadcaster {
   deviceId: string;
   broadcasterName: string;
@@ -14,6 +22,7 @@ export interface UnifiedBroadcaster {
   receivedAt: number | null;
   offlineExpiresAt: number | null;
   clientVersion: string | null;
+  lanPeer?: LanPeerInfo | null;
 }
 
 /** 在线连接的诊断信息（socket 层维护，仅供后台展示）。 */

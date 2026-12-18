@@ -1272,7 +1272,8 @@ double CWebScoreDlg::GetEffectiveVisualScale() const
 
 int CWebScoreDlg::GetReferenceClientWidth() const
 {
-    return m_consolePanelExpanded ? kExpandedClientWidth : kCompactClientWidth;
+    const int baseWidth = m_consolePanelExpanded ? kExpandedClientWidth : kCompactClientWidth;
+    return baseWidth + m_broadcasterSidebarExtraWidth;
 }
 
 int CWebScoreDlg::GetReferenceClientHeight() const
@@ -1349,4 +1350,17 @@ void CWebScoreDlg::SetRealtimeSyncExpanded(bool expanded)
     ApplyExpandedWindowSize();
     WriteWebHostDiagnostics(expanded ?
         L"实时同步提示显示扩高" : L"实时同步提示隐藏还原");
+}
+
+void CWebScoreDlg::SetBroadcasterSidebarExtraWidth(int extraWidth)
+{
+    const int clamped = max(0, min(160, extraWidth));
+    if (m_broadcasterSidebarExtraWidth == clamped) return;
+    m_broadcasterSidebarExtraWidth = clamped;
+    if (!m_userResizing) {
+        ApplyExpandedWindowSize();
+    }
+    CString reason;
+    reason.Format(L"主播同步图谱动态扩宽(+%dpx)", clamped);
+    WriteWebHostDiagnostics(reason);
 }

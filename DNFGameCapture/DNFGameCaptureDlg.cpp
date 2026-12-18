@@ -8690,7 +8690,9 @@ CDNFGameCaptureDlg::CDNFGameCaptureDlg() {
     // 1. 🚨【关键修复】：在第一行初始化 COM 组件！这能直接解决 0x800401f0 闪退报错！
     CoInitialize(NULL);
     // 云端连接成功后会上报当前软件版本，用于主播列表和后台显示。
-    CloudMatchClient::SetClientVersion(std::string(CW2A(CURRENT_VERSION, CP_UTF8)));
+    const std::string localClientVer = std::string(CW2A(CURRENT_VERSION, CP_UTF8));
+    CloudMatchClient::SetClientVersion(localClientVer);
+    m_keyMappingLanService.SetLocalCloudIdentity("", localClientVer);
     m_bIsAuthValid = false;
     m_pWebDlg = nullptr;
     m_pKillDisplayDlg = nullptr;
@@ -20125,6 +20127,11 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
                 m_pWebDlg->SetConsolePanelExpanded(j.value("open", false));
             }
         }
+        else if (action == "cmd_set_broadcaster_sidebar_extra_width") {
+            if (m_pWebDlg) {
+                m_pWebDlg->SetBroadcasterSidebarExtraWidth(j.value("extraWidth", 0));
+            }
+        }
         else if (action == "cmd_set_identity_panel_open") {
             if (m_pWebDlg) {
                 m_pWebDlg->SetPlayerIdentityPanelExpanded(j.value("open", false));
@@ -20547,6 +20554,8 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
                 m_keyMappingLanPort = static_cast<unsigned short>(requestedPort);
             }
             m_keyMappingLanService.SetTeamSyncClientWriteAllowed(m_teamSyncAllowClientWrite);
+            m_keyMappingLanService.SetLocalCloudIdentity(m_cloudMatchDeviceId,
+                std::string(CW2A(CURRENT_VERSION, CP_UTF8)));
             std::string error;
             const bool started = m_keyMappingLanService.StartServer(
                 m_keyMappingLanPort,
@@ -20626,6 +20635,8 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
                 m_keyMappingLanServerAddress = address;
                 m_keyMappingLanClientPairCode = pairCode;
                 SaveKeyMappingLanSettings();
+                m_keyMappingLanService.SetLocalCloudIdentity(m_cloudMatchDeviceId,
+                    std::string(CW2A(CURRENT_VERSION, CP_UTF8)));
                 std::string error;
                 const bool started = m_keyMappingLanService.StartClient(
                     std::string(CW2A(address, CP_UTF8)), m_keyMappingLanPort,
@@ -20812,6 +20823,8 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
             m_keyMappingLanPairCode = DnfGenerateKeyMappingPairCode();
             SaveKeyMappingLanSettings();
             if (restartServer) {
+                m_keyMappingLanService.SetLocalCloudIdentity(m_cloudMatchDeviceId,
+                    std::string(CW2A(CURRENT_VERSION, CP_UTF8)));
                 std::string error;
                 m_keyMappingLanService.StartServer(
                     m_keyMappingLanPort,
@@ -22397,6 +22410,8 @@ json CDNFGameCaptureDlg::BuildKeyMappingSettingsJson()
     lan["clientPairCode"] = DnfJsonUtf8(m_keyMappingLanClientPairCode);
     lan["serverId"] = lanStatus.serverId;
     lan["remoteDeviceName"] = lanStatus.remoteDeviceName;
+    lan["remoteCloudDeviceId"] = lanStatus.remoteCloudDeviceId;
+    lan["remoteClientVersion"] = lanStatus.remoteClientVersion;
     lan["teamSyncPending"] = m_keyMappingLanService.IsTeamSyncPending();
     lan["teamSyncCanUndo"] = m_teamSyncBackupAvailable && !m_teamSyncAutoReceive;
     lan["teamSyncSupported"] = lanStatus.teamSyncSupported;
@@ -27028,6 +27043,14 @@ LRESULT CDNFGameCaptureDlg::OnKeyMappingLanChanged(WPARAM wParam, LPARAM lParam)
     }
 
     m_keyMappingLanWasConnected = status.connected;
+    m_keyMappingLanService.SetLocalCloudIdentity(m_cloudMatchDeviceId,
+        std::string(CW2A(CURRENT_VERSION, CP_UTF8)));
+    m_cloudMatchClient.SetLanPeerStatus(
+        status.connected,
+        DnfKeyMappingLanRoleName(m_keyMappingLanRole),
+        status.remoteDeviceName,
+        status.remoteCloudDeviceId,
+        status.remoteClientVersion);
     PollKeyMappingState();
     BroadcastStateToWeb();
     return 0;

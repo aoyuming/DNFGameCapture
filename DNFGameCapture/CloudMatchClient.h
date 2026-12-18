@@ -45,6 +45,10 @@ public:
 
     // 进程级：云端连接成功后以 client:info 事件上报的软件版本号（旧服务端会忽略该事件）。
     static void SetClientVersion(const std::string& version);
+    // 上报当前局域网双机协同状态（无 ack，旧服务端自动忽略）。
+    void SetLanPeerStatus(bool connected, const std::string& role,
+        const std::string& peerName, const std::string& peerDeviceId = {},
+        const std::string& peerVersion = {});
 
     bool RegisterDevice(const std::string& deviceId);
     bool JoinRoom(const std::string& roomId, const std::string& broadcasterName);

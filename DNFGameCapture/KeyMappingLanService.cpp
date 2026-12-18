@@ -269,6 +269,14 @@ void KeyMappingLanService::SetRole(KeyMappingLanRole role)
     NotifyStateChanged();
 }
 
+void KeyMappingLanService::SetLocalCloudIdentity(const std::string& cloudDeviceId,
+    const std::string& clientVersion)
+{
+    std::lock_guard<std::mutex> lock(m_statusMutex);
+    m_localCloudDeviceId = cloudDeviceId;
+    m_localClientVersion = clientVersion;
+}
+
 bool KeyMappingLanService::StartServer(unsigned short port, const std::string& pairCode,
     const std::string& serverId, const std::string& deviceName, std::string& error)
 {
@@ -301,6 +309,8 @@ bool KeyMappingLanService::StartServer(unsigned short port, const std::string& p
         m_status.teamSyncClientWriteAllowed =
             m_teamSyncClientWriteAllowed.load(std::memory_order_acquire);
         m_status.remoteDeviceName.clear();
+        m_status.remoteCloudDeviceId.clear();
+        m_status.remoteClientVersion.clear();
         m_status.serverId = serverId;
         m_status.serverAddress.clear();
         m_status.pairCode = pairCode;
@@ -355,6 +365,8 @@ bool KeyMappingLanService::StartClient(const std::string& address, unsigned shor
         m_status.teamSyncClientWriteAllowed = false;
         m_status.teamSyncAutoSend = m_teamSyncAutoSend.load(std::memory_order_acquire);
         m_status.remoteDeviceName.clear();
+        m_status.remoteCloudDeviceId.clear();
+        m_status.remoteClientVersion.clear();
         m_status.serverAddress = address;
         m_status.pairCode = pairCode;
         m_status.port = port;
@@ -438,6 +450,8 @@ void KeyMappingLanService::StopNetwork()
         m_status.teamSyncSubscribed = false;
         m_status.teamSyncClientWriteAllowed = false;
         m_status.remoteDeviceName.clear();
+        m_status.remoteCloudDeviceId.clear();
+        m_status.remoteClientVersion.clear();
         if (!m_status.status.empty()) m_status.status = "stopped";
     }
     NotifyStateChanged();
@@ -917,6 +931,8 @@ void KeyMappingLanService::ServerThreadMain()
                     m_status.connected = false;
                     m_status.teamSyncSubscribed = false;
                     m_status.remoteDeviceName.clear();
+                    m_status.remoteCloudDeviceId.clear();
+                    m_status.remoteClientVersion.clear();
                     m_status.status = "listening";
                 }
                 NotifyStateChanged();
@@ -940,14 +956,24 @@ void KeyMappingLanService::ServerThreadMain()
                             paired = true;
                             activeClientId = message.value("clientId", std::string());
                             lastHeartbeat = Clock::now();
-                            SendJsonFrame(clientSocket, json({
+                            std::string localCloudId;
+                            std::string localClientVer;
+                            {
+                                std::lock_guard<std::mutex> lock(m_statusMutex);
+                                localCloudId = m_localCloudDeviceId;
+                                localClientVer = m_localClientVersion;
+                            }
+                            json acceptedPayload = {
                                 { "type", "accepted" },
                                 { "version", kProtocolVersion },
                                 { "serverId", startup.serverId },
                                 { "name", m_deviceName },
                                 { "capabilities", json::array({ "team_sync_v1", "team_sync_push_v1",
                                     "team_sync_bidirectional_v1", "remote_control_v1" }) }
-                            }).dump());
+                            };
+                            if (!localCloudId.empty()) acceptedPayload["cloudDeviceId"] = localCloudId;
+                            if (!localClientVer.empty()) acceptedPayload["clientVersion"] = localClientVer;
+                            SendJsonFrame(clientSocket, acceptedPayload.dump());
                             const bool writeAllowed =
                                 m_teamSyncClientWriteAllowed.load(std::memory_order_acquire);
                             SendJsonFrame(clientSocket, json({
@@ -967,6 +993,8 @@ void KeyMappingLanService::ServerThreadMain()
                                 m_status.connected = true;
                                 m_status.teamSyncSubscribed = false;
                                 m_status.remoteDeviceName = message.value("name", std::string());
+                                m_status.remoteCloudDeviceId = message.value("cloudDeviceId", std::string());
+                                m_status.remoteClientVersion = message.value("clientVersion", std::string());
                                 m_status.status = "connected";
                             }
                             NotifyStateChanged();
@@ -991,6 +1019,8 @@ void KeyMappingLanService::ServerThreadMain()
                                 m_status.connected = false;
                                 m_status.teamSyncSubscribed = false;
                                 m_status.remoteDeviceName.clear();
+                                m_status.remoteCloudDeviceId.clear();
+                                m_status.remoteClientVersion.clear();
                                 m_status.status = "listening";
                             }
                             NotifyStateChanged();
@@ -1098,6 +1128,8 @@ void KeyMappingLanService::ServerThreadMain()
                         m_status.connected = false;
                         m_status.teamSyncSubscribed = false;
                         m_status.remoteDeviceName.clear();
+                        m_status.remoteCloudDeviceId.clear();
+                        m_status.remoteClientVersion.clear();
                         m_status.status = "listening";
                     }
                     NotifyStateChanged();
@@ -1245,6 +1277,8 @@ void KeyMappingLanService::ServerThreadMain()
                         m_status.connected = false;
                         m_status.teamSyncSubscribed = false;
                         m_status.remoteDeviceName.clear();
+                        m_status.remoteCloudDeviceId.clear();
+                        m_status.remoteClientVersion.clear();
                         m_status.status = "listening";
                     }
                     NotifyStateChanged();
@@ -1265,6 +1299,8 @@ void KeyMappingLanService::ServerThreadMain()
                     m_status.connected = false;
                     m_status.teamSyncSubscribed = false;
                     m_status.remoteDeviceName.clear();
+                    m_status.remoteCloudDeviceId.clear();
+                    m_status.remoteClientVersion.clear();
                     m_status.status = "listening";
                 }
                 NotifyStateChanged();
@@ -1303,6 +1339,13 @@ void KeyMappingLanService::ClientThreadMain()
         else if (TrackSocket(m_connectionSocket, socket)) {
             SetSocketNoDelay(socket);
             SetSocketTimeouts(socket, 1500);
+            std::string localCloudId;
+            std::string localClientVer;
+            {
+                std::lock_guard<std::mutex> lock(m_statusMutex);
+                localCloudId = m_localCloudDeviceId;
+                localClientVer = m_localClientVersion;
+            }
             json hello = {
                 { "type", "hello" },
                 { "version", kProtocolVersion },
@@ -1310,6 +1353,8 @@ void KeyMappingLanService::ClientThreadMain()
                 { "clientId", m_localDeviceId },
                 { "name", m_deviceName }
             };
+            if (!localCloudId.empty()) hello["cloudDeviceId"] = localCloudId;
+            if (!localClientVer.empty()) hello["clientVersion"] = localClientVer;
             std::string responsePayload;
             bool accepted = SendJsonFrame(socket, hello.dump()) && ReceiveJsonFrame(socket, responsePayload);
             std::string rejectionReason;
@@ -1325,6 +1370,8 @@ void KeyMappingLanService::ClientThreadMain()
                         m_status.status = "connected";
                         m_status.serverId = response.value("serverId", std::string());
                         m_status.remoteDeviceName = response.value("name", std::string());
+                        m_status.remoteCloudDeviceId = response.value("cloudDeviceId", std::string());
+                        m_status.remoteClientVersion = response.value("clientVersion", std::string());
                         m_status.teamSyncSupported = false;
                         m_status.teamSyncPushSupported = false;
                         m_status.teamSyncBidirectionalSupported = false;
@@ -1619,6 +1666,8 @@ void KeyMappingLanService::ClientThreadMain()
                 m_status.teamSyncSubscribed = false;
                 m_status.remoteControlSupported = false;
                 m_status.remoteDeviceName.clear();
+                m_status.remoteCloudDeviceId.clear();
+                m_status.remoteClientVersion.clear();
             }
             NotifyStateChanged();
         }
@@ -1640,6 +1689,8 @@ void KeyMappingLanService::ClientThreadMain()
         m_status.remoteControlSupported = false;
         m_status.teamSyncClientWriteAllowed = false;
         m_status.remoteDeviceName.clear();
+        m_status.remoteCloudDeviceId.clear();
+        m_status.remoteClientVersion.clear();
     }
     NotifyStateChanged();
 }

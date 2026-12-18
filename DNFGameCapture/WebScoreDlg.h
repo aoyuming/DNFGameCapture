@@ -25,6 +25,7 @@ public:
 	void SetPlayerIdentityPanelExpanded(bool expanded);
 	void SetAliasPopoverExpanded(bool expanded);
 	void SetRealtimeSyncExpanded(bool expanded);
+	void SetBroadcasterSidebarExtraWidth(int extraWidth);
 	void ResizeWindowToSize(int targetWindowW, int targetWindowH);
 	void ResizeWindowForClientSize(int targetClientW, int targetClientH);
 	void WriteWebHostDiagnostics(const CString& reason);
@@ -69,6 +70,7 @@ private:
 	bool m_playerIdentityExpanded = false;
 	bool m_aliasPopoverExpanded = false;
 	bool m_realtimeSyncExpanded = false;
+	int m_broadcasterSidebarExtraWidth = 0;
 	bool m_initialWindowSizeApplied = false;
 	double m_currentWebZoom = 0.0;
 	bool m_webZoomCalibrated = false;

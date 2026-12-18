@@ -53,6 +53,7 @@ import {
   recordDeviceClientVersion,
   renameUnifiedBroadcaster,
   type ActiveClientInfo,
+  type LanPeerInfo,
 } from './unified.js';
 
 type DatabaseConnection = ReturnType<typeof openDatabase>;
@@ -75,8 +76,17 @@ const requestIdSchema = z.string().min(1).max(128);
 const FIXED_ROOM_IDS = ['59', 'li-yong', 'wen-rou'] as const;
 const UNIFIED_POOL_NAMESPACE = 'broadcasters:all';
 const MAX_CLIENT_INFO_EVENTS_PER_CONNECTION = 5;
+const MAX_LAN_PEER_EVENTS_PER_WINDOW = 60;
+const LAN_PEER_WINDOW_MS = 60_000;
 const clientInfoSchema = z.object({
   clientVersion: z.string().trim().regex(CLIENT_VERSION_PATTERN),
+}).passthrough();
+const lanPeerSchema = z.object({
+  connected: z.boolean(),
+  role: z.enum(['server', 'client', 'standalone']).optional(),
+  peerName: z.string().trim().max(128).optional(),
+  peerDeviceId: z.union([deviceIdSchema, z.literal('')]).optional(),
+  peerVersion: z.union([z.string().trim().regex(CLIENT_VERSION_PATTERN), z.literal('')]).optional(),
 }).passthrough();
 const unifiedNameSchema = z.object({
   broadcasterName: z.string().min(1).max(512),
@@ -235,6 +245,7 @@ interface AuthenticatedSocketData {
   licenseDeviceId?: string;
   clientVersion?: string;
   clientIp?: string;
+  lanPeer?: LanPeerInfo | null;
 }
 
 function isTemporaryCloudDeviceId(deviceId: string): boolean {
@@ -448,6 +459,27 @@ export function registerCloudMatchSocketHandlers(
   const buildUnifiedDirectory = (forDeviceId = '') => {
     const activeDeviceIds = new Set(activeSockets.keys());
     const broadcasters = listUnifiedBroadcasters(db, activeDeviceIds, now());
+    const byId = new Map(broadcasters.map((item) => [item.deviceId, item]));
+    for (const item of broadcasters) {
+      const sock = activeSockets.get(item.deviceId);
+      const raw = sock ? (sock.data as AuthenticatedSocketData).lanPeer : null;
+      if (raw && raw.connected && raw.peerName) {
+        const linked = raw.peerDeviceId && raw.peerDeviceId !== item.deviceId
+          ? byId.get(raw.peerDeviceId)
+          : undefined;
+        item.lanPeer = {
+          connected: true,
+          role: raw.role,
+          peerName: (linked?.broadcasterName || raw.peerName).trim(),
+          peerDeviceId: raw.peerDeviceId && raw.peerDeviceId !== item.deviceId
+            ? raw.peerDeviceId
+            : null,
+          peerVersion: linked?.clientVersion || raw.peerVersion || null,
+        };
+      } else {
+        item.lanPeer = null;
+      }
+    }
     const relations = listAllRealtimeSync(db, now());
     return {
       broadcasters,
@@ -872,6 +904,41 @@ export function registerCloudMatchSocketHandlers(
         if (recordDeviceClientVersion(db, deviceId, clientVersion)) emitUnifiedChanged('client_info');
       } catch {
         // Version reporting is diagnostic and must never affect the connection.
+      }
+    });
+    let lanPeerWindowStart = Date.now();
+    let lanPeerWindowCount = 0;
+    // 客户端上报局域网双机协同对端信息（无 ack，旧客户端不发，旧服务端自动忽略）。
+    socket.on('client:lan_peer', (payload: unknown) => {
+      const nowMs = Date.now();
+      if (nowMs - lanPeerWindowStart >= LAN_PEER_WINDOW_MS) {
+        lanPeerWindowStart = nowMs;
+        lanPeerWindowCount = 0;
+      }
+      lanPeerWindowCount += 1;
+      if (lanPeerWindowCount > MAX_LAN_PEER_EVENTS_PER_WINDOW) return;
+      const parsed = lanPeerSchema.safeParse(payload);
+      if (!parsed.success) return;
+      const data = socket.data as AuthenticatedSocketData;
+      const peerName = (parsed.data.peerName || '').trim().slice(0, 64);
+      const rawPeerId = (parsed.data.peerDeviceId || '').trim();
+      const peerDeviceId = rawPeerId && rawPeerId !== deviceId ? rawPeerId : null;
+      const peerVersion = (parsed.data.peerVersion || '').trim() || null;
+      const nextPeer: LanPeerInfo | null = parsed.data.connected && peerName
+        ? {
+            connected: true,
+            role: parsed.data.role === 'client' ? 'client' : 'server',
+            peerName,
+            peerDeviceId,
+            peerVersion,
+          }
+        : null;
+      const prevKey = JSON.stringify(data.lanPeer ?? null);
+      const nextKey = JSON.stringify(nextPeer);
+      if (prevKey === nextKey) return;
+      data.lanPeer = nextPeer;
+      if (activeSockets.get(deviceId) === socket) {
+        emitUnifiedChanged('lan_peer');
       }
     });
     let restoredRoomId: string | null = null;
