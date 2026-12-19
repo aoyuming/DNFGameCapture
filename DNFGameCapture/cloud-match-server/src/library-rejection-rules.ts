@@ -118,6 +118,7 @@ export function createRejectionRule(
   db: Database.Database,
   input: CreateRejectionRuleInput,
   nowSec: number,
+  options?: { skipRevisionBump?: boolean },
 ): { rule: RejectionRule; revision: number } {
   const targetName = input.targetName.trim();
   const targetNameNorm = normalizeKey(targetName);
@@ -155,7 +156,7 @@ export function createRejectionRule(
     needsRevisionBump = clientDeleteInt === 1;
   }
 
-  const revision = needsRevisionBump
+  const revision = (needsRevisionBump && !options?.skipRevisionBump)
     ? bumpLibraryRevision(db)
     : ((db.prepare('SELECT revision FROM player_library_meta WHERE id = 1').get() as
         { revision: number } | undefined)?.revision ?? 0);

@@ -1,8 +1,8 @@
 # DNF点将工具（DNFGameCapture）项目说明
 
-一键 Release x64 编译并生成客户端更新包：powershell -ExecutionPolicy Bypass -File scripts\build-and-package-client.ps1。更新包默认生成在仓库根目录 x64\Release\update_v613.zip，不会覆盖该目录中的本地配置或选手数据。
+一键 Release x64 编译并生成客户端更新包：powershell -ExecutionPolicy Bypass -File scripts\build-and-package-client.ps1。更新包默认生成在仓库根目录 x64\Release\update_v614.zip，不会覆盖该目录中的本地配置或选手数据。
 
-当前版本：**6.1.3**（EXE FileVersion / ProductVersion `6.1.3.0`，前端缓存标识 `20261218-6.1.3-1`）
+当前版本：**6.1.4**（EXE FileVersion / ProductVersion `6.1.4.0`，前端缓存标识 `20261219-6.1.4-1`）
 
 面向 DNF 擂台 / 赛事直播的自动人头记分与主播工具。
 

@@ -572,7 +572,8 @@ export function mutatePublicLibrary(db: Database.Database, revision: number, now
     const keptRedirects = mode === 'delete'
       ? current.entityRedirects.filter(item => item.toEntityId !== id && item.fromEntityId !== id)
       : undefined;
-    publishEntities(db, projected, current.entities, now, keptRedirects);
+    const nextRevAfterPublish = publishEntities(db, projected, current.entities, now, keptRedirects);
+    const alreadyBumped = nextRevAfterPublish > current.revision;
     let purgedRuleCount = 0;
     if (mode === 'delete' && previousEntity && deleteOptions?.purgeClients) {
       const cooldownDays = deleteOptions.cooldownDays === undefined ? 30 : deleteOptions.cooldownDays;
@@ -590,7 +591,7 @@ export function mutatePublicLibrary(db: Database.Database, revision: number, now
           value: '',
           cooldownDays,
           clientDelete: true,
-        }, now);
+        }, now, { skipRevisionBump: alreadyBumped });
         purgedRuleCount += 1;
       }
     } else if (mode === 'replace' && previousEntity && deleteOptions?.silenceRemoved) {
@@ -617,7 +618,7 @@ export function mutatePublicLibrary(db: Database.Database, revision: number, now
           value: clean,
           cooldownDays,
           clientDelete,
-        }, now);
+        }, now, { skipRevisionBump: alreadyBumped });
         purgedRuleCount += 1;
       }
 
@@ -635,7 +636,7 @@ export function mutatePublicLibrary(db: Database.Database, revision: number, now
           value: clean,
           cooldownDays,
           clientDelete,
-        }, now);
+        }, now, { skipRevisionBump: alreadyBumped });
         purgedRuleCount += 1;
       }
     }
@@ -1059,6 +1060,86 @@ export function adminPublishPlayerLibrary(
       diff.counts.addedNames + diff.counts.removedNames +
       diff.counts.addedGameIds + diff.counts.removedGameIds
     ) > 0;
+    // Automatically write 30-day client_delete=1 rejection rules for anything deleted via admin direct-publish,
+    // matching backend deletion semantics so stale clients / scoreboard syncs cannot resurrect deleted IDs/aliases/players.
+    let purgedRuleCount = 0;
+    if (hasChanges) {
+      const alreadyBumped = nextRevision > current.revision;
+      const publishedById = new Map(published.entities.map(entity => [entity.entityId, entity]));
+      const publishedRedirects = new Map(published.entityRedirects.map(item => [item.fromEntityId, item.toEntityId]));
+      const publishedAllNameKeys = new Set<string>();
+      for (const entity of published.entities) {
+        for (const name of entity.names) publishedAllNameKeys.add(key(name));
+      }
+      const cooldownDays = 30;
+      for (const prevEntity of current.entities) {
+        const resolvedId = publishedRedirects.get(prevEntity.entityId) ?? prevEntity.entityId;
+        const updatedEntity = publishedById.get(resolvedId);
+        if (!updatedEntity) {
+          // Only treat as a deleted player if none of its names were moved/merged into another live entity.
+          const anyNameSurvived = prevEntity.names.some(name => publishedAllNameKeys.has(key(name)));
+          if (!anyNameSurvived) {
+            const seenNames = new Set<string>();
+            for (const name of prevEntity.names) {
+              const clean = name.trim();
+              if (!clean) continue;
+              const norm = key(clean);
+              if (seenNames.has(norm)) continue;
+              seenNames.add(norm);
+              createRejectionRule(db, {
+                kind: 'player',
+                entityId: prevEntity.entityId,
+                targetName: clean,
+                value: '',
+                cooldownDays,
+                clientDelete: true,
+              }, now, { skipRevisionBump: alreadyBumped });
+              purgedRuleCount += 1;
+            }
+          }
+          continue;
+        }
+        const targetName = updatedEntity.names[0] ?? prevEntity.names[0] ?? resolvedId;
+        const nextGameIdKeys = new Set(updatedEntity.gameIds.map(key));
+
+        const seenRemovedNames = new Set<string>();
+        for (const oldName of prevEntity.names) {
+          const clean = oldName.trim();
+          if (!clean) continue;
+          const norm = key(clean);
+          // Skip names that still exist on this or another entity (e.g., player split).
+          if (publishedAllNameKeys.has(norm) || seenRemovedNames.has(norm)) continue;
+          seenRemovedNames.add(norm);
+          createRejectionRule(db, {
+            kind: 'alias',
+            entityId: resolvedId,
+            targetName,
+            value: clean,
+            cooldownDays,
+            clientDelete: true,
+          }, now, { skipRevisionBump: alreadyBumped });
+          purgedRuleCount += 1;
+        }
+
+        const seenRemovedGameIds = new Set<string>();
+        for (const oldGid of prevEntity.gameIds) {
+          const clean = oldGid.trim();
+          if (!clean) continue;
+          const norm = key(clean);
+          if (nextGameIdKeys.has(norm) || seenRemovedGameIds.has(norm)) continue;
+          seenRemovedGameIds.add(norm);
+          createRejectionRule(db, {
+            kind: 'game_id',
+            entityId: resolvedId,
+            targetName,
+            value: clean,
+            cooldownDays,
+            clientDelete: true,
+          }, now, { skipRevisionBump: alreadyBumped });
+          purgedRuleCount += 1;
+        }
+      }
+    }
     if (deviceId && hasChanges) {
       const removedList: Array<{ entityId: string; playerName: string; gameId: string }> = [];
       for (const u of diff.updatedPlayers) {
@@ -1075,11 +1156,13 @@ export function adminPublishPlayerLibrary(
         `管理员直写免审生效（版本 v${nextRevision}）`,
       );
     }
+    const finalRevision = (db.prepare('SELECT revision FROM player_library_meta WHERE id=1').get() as { revision: number }).revision;
     return {
-      revision: nextRevision,
+      revision: finalRevision,
       entityCount: published.entities.length,
       gameIdCount: published.entities.reduce((sum, entity) => sum + entity.gameIds.length, 0),
       changed: hasChanges,
+      purgedRuleCount,
       diffSummary: diff.summary,
       diff,
     };
@@ -1295,6 +1378,7 @@ export function reviewAdminSubmissions(db: Database.Database, revision: number, 
       const allDeleteRequests = submissions.flatMap(submission => submission.deleteRequests ?? []);
       let nextEntities = accepted.length ? additiveEntities(current.entities, accepted) : structuredClone(current.entities);
       let appliedDeleteCount = 0;
+      const executedDeletes: Array<{ entityId: string; targetName: string; gameId: string }> = [];
       if (allDeleteRequests.length) {
         const deleteMap = new Map<string, Set<string>>();
         for (const req of allDeleteRequests) {
@@ -1305,9 +1389,20 @@ export function reviewAdminSubmissions(db: Database.Database, revision: number, 
         nextEntities = nextEntities.map(entity => {
           const toDelete = deleteMap.get(entity.entityId);
           if (!toDelete || !toDelete.size) return entity;
-          const filtered = entity.gameIds.filter(gid => !toDelete.has(key(gid)));
-          if (filtered.length !== entity.gameIds.length) {
-            appliedDeleteCount += (entity.gameIds.length - filtered.length);
+          const removedGids: string[] = [];
+          const filtered = entity.gameIds.filter(gid => {
+            if (toDelete.has(key(gid))) {
+              removedGids.push(gid);
+              return false;
+            }
+            return true;
+          });
+          if (removedGids.length) {
+            appliedDeleteCount += removedGids.length;
+            const targetName = entity.names[0] ?? entity.entityId;
+            for (const gid of removedGids) {
+              executedDeletes.push({ entityId: entity.entityId, targetName, gameId: gid });
+            }
             return { ...entity, gameIds: filtered };
           }
           return entity;
@@ -1315,6 +1410,30 @@ export function reviewAdminSubmissions(db: Database.Database, revision: number, 
       }
       if (accepted.length || appliedDeleteCount > 0) {
         nextRevision = publishEntities(db, nextEntities, current.entities, now, undefined, undefined, 'review_approve');
+        if (executedDeletes.length) {
+          const alreadyBumped = nextRevision > current.revision;
+          const publishedAfter = listPlayerLibrary(db);
+          const publishedRedirects = new Map(publishedAfter.entityRedirects.map(item => [item.fromEntityId, item.toEntityId]));
+          const publishedById = new Map(publishedAfter.entities.map(entity => [entity.entityId, entity]));
+          const seenDeleted = new Set<string>();
+          for (const del of executedDeletes) {
+            const resolvedId = publishedRedirects.get(del.entityId) ?? del.entityId;
+            const liveEntity = publishedById.get(resolvedId);
+            const targetName = liveEntity?.names[0] ?? del.targetName;
+            const dedupeKey = `${resolvedId}\0${key(del.gameId)}`;
+            if (seenDeleted.has(dedupeKey)) continue;
+            seenDeleted.add(dedupeKey);
+            createRejectionRule(db, {
+              kind: 'game_id',
+              entityId: resolvedId,
+              targetName,
+              value: del.gameId,
+              cooldownDays: 30,
+              clientDelete: true,
+            }, now, { skipRevisionBump: alreadyBumped });
+          }
+          nextRevision = (db.prepare('SELECT revision FROM player_library_meta WHERE id=1').get() as { revision: number }).revision;
+        }
       }
     }
     const pendingIds: number[] = [];

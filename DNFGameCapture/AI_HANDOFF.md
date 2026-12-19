@@ -2,7 +2,7 @@
 
 > 本文档随每次重要 Git 提交同步更新，专门记录代码里看不出来或极易踩坑的环境约定、架构约束与近期改动，方便下一位 AI 快速接手，不走回头路。
 >
-> **最后更新**：2026-12-18（当前客户端版本：v6.1.3 / 分支 `codex/editable-seat-label-txt-prefix`）
+> **最后更新**：2026-12-19（当前客户端版本：v6.1.4 / 分支 `codex/editable-seat-label-txt-prefix`）
 
 ---
 
@@ -24,7 +24,7 @@
   - **每次改完前端文件必须同步复制到 `x64\Release\web前端\`**（纯前端改动无需重新编译 EXE，刷新或重开软件即生效）。
 - **客户端发版与打包注意事项**：
   - 升级版本号需同步更新：`DNFGameCaptureDlg.h`（`CURRENT_VERSION`）、`DNFGameCapture.rc`（**UTF-16LE BOM，编辑时务必保持编码不破坏中文资源**）、`web前端/index.html` 与 `main.js`（`WEB_LAYOUT_VERSION` 及 `?v=` 缓存参数）、`scripts/build-and-package-client.ps1`、`scripts/package-production-client.ps1`、`scripts/installer/DNFGameCapture-setup.iss`、`README.md` 与 `DNFGameCapture/README.md`。
-  - 使用 `powershell -ExecutionPolicy Bypass -File scripts\package-production-client.ps1 -ClientVersion '6.1.3'` 生成 `C:\Users\BRO\source\repos\DNFGameCapture\x64\Release\update_v613.zip`（脚本会自动校验 EXE `FileVersion`、生产 OSS manifest、`web前端/` SHA256 与音频文件）。
+  - 使用 `powershell -ExecutionPolicy Bypass -File scripts\package-production-client.ps1 -ClientVersion '6.1.4'` 生成 `C:\Users\BRO\source\repos\DNFGameCapture\x64\Release\update_v614.zip`（脚本会自动校验 EXE `FileVersion`、生产 OSS manifest、`web前端/` SHA256 与音频文件）。
 - **本机客户端 SQLite 位置**：`C:\Users\BRO\AppData\Roaming\DNFGameCapture\production\player_library.db`（测试时请用临时目录隔离，切勿直接改脏此库）。
 
 ### 1.2 服务端构建与一键部署（`cloud-match-server`）
@@ -84,9 +84,11 @@
   - 混合投稿因冲突部分通过并执行 `deleteRequests` 后，必须把该条待审记录的 `delete_requests_json` 清空为 `'[]'`；单条驳回（`rejectAdminAddition`）与冲突合并（`resolveAdminConflictGroups`）不可在仍有 `deleteRequests` 时提前结单；
   - `web前端/main.js` 的全部 3 个游戏 ID 编辑/改名入口（铅笔改名 `cmd_identity_rename_id`、展开批量编辑保存 `.identity-id-save`、主面板 `updateAliasForPlayer`）在归一化后旧 ID ≠ 新 ID 时必须调用 `recordPendingGameIdDelete`（纯大小写修改不登记删除）；
   - `DNFGameCaptureDlg.cpp` 管理员直写时绕过本地内容去重器 `m_playerLibraryPushTracker.ShouldSkip`，交由服务端校验 `baseRevision` 与精确 diff（无变化返回 `changed: false`）。
-- **后台删除选手 / 别名 / 游戏 ID 防复活**：
+- **后台与直写删除选手 / 别名 / 游戏 ID 防复活（v6.1.4 加固红线）**：
   - `mutatePublicLibrary(..., 'delete')` 已允许删除承接过历史合并重定向的选手（自动清理悬空重定向并留存快照）；后台删除弹窗默认勾选 `purgeClients: true`，写入 `kind='player', client_delete=1` 规则；
-  - `PUT /admin/api/library/entities/:entityId`（`mutatePublicLibrary(..., 'replace')`）支持 `silenceRemoved`、`clientDeleteRemoved`、`cooldownDays` 参数；后台公共库编辑页保存时若检测到移除了别名或游戏 ID，会弹出 `#save-removed-dialog`（默认勾选静默 + 客户端清理 30 天），自动写入 `kind='alias'` 与 `kind='game_id'` 规则，并返回写入规则后的最新 `published.revision`；重新加回或回滚快照时 `revokeRestoredRejectionRules()` 会自动撤销对应规则。
+  - `PUT /admin/api/library/entities/:entityId`（`mutatePublicLibrary(..., 'replace')`）支持 `silenceRemoved`、`clientDeleteRemoved`、`cooldownDays` 参数；后台公共库编辑页保存时若检测到移除了别名或游戏 ID，会弹出 `#save-removed-dialog`（默认勾选静默 + 客户端清理 30 天），自动写入 `kind='alias'` 与 `kind='game_id'` 规则；
+  - **客户端管理员直写删除 & 审核通过删除申请同样自动写清理规则**：`adminPublishPlayerLibrary` 删除游戏 ID / 别名 / 整位选手以及 `reviewAdminSubmissions` 批准 `deleteRequests` 时，均自动写入 30 天 `client_delete=1` 静默清理规则（自动跳过合并/拆分迁移的实体与别名；同一发布事务通过 `createRejectionRule(..., { skipRevisionBump: alreadyBumped })` 避免版本号跳号）；重新加回或回滚快照时 `revokeRestoredRejectionRules()` 会自动撤销对应规则；
+  - **客户端严禁比分同步 / 场上旧配置回灌选手库**：一次同步（`cmd_cloud_sync_once`）与实时同步（`HandleCloudMatchRealtimeSnapshot`）不再调用 `QueueSyncedPlayerLibrary` 把远端场上旧 ID 倒灌进本地 `player_library.db`；`StartAliasDbAutoSyncAttempt` 与 `OnBnClickedApply` 统一用 `SaveAliasDB(false)`，`OnBnClickedQuickAdd` 仅写入本次手动新增的 ID；每次权威云端拉取后通过 `PruneActiveRosterAfterCloudLibraryPull`（非实时跟随状态下）同步清理 `m_players` / `players_config.txt` 里已被云端删除的过期 ID（同时完整保留本地自增 ID 与本地临时选手）。
 - **前端内存缓存同步**：
   - `web前端/main.js` 在收到新版本 `savedDB` 时必须同步清理内存 `playerDB`（删除已移除的键、更新已有键），避免删掉的别名/ID 在本次运行中残留于弹窗或自动补全。
 
@@ -128,6 +130,12 @@
 ---
 
 ## 4. 近期提交核心变更与验证摘要
+
+- **防云端已删游戏 ID 复活（服务端 + 客户端双端闭环）+ 关联名称紧凑横排布局 + v6.1.4 发版（2026-12-19）**：
+  - **根因**：(1) 一次同步 / 实时同步曾通过 `QueueSyncedPlayerLibrary` 将其他主播场上快照里的旧 ID 倒灌进本地 `player_library.db`，启动自动同步 `StartAliasDbAutoSyncAttempt` / `OnBnClickedApply` 的 `SaveAliasDB(true)` 又会把 `players_config.txt` 旧阵容回灌入库，三方合并误判为本机新增并在管理员直写时推回云端（如 `v206→v207` 复活 11 个旧 ID）；(2) 客户端管理员直写删除（`adminPublishPlayerLibrary`）与审核通过删除申请（`reviewAdminSubmissions`）未写入 `client_delete=1` 清理规则。
+  - **服务端**（`library-admin-data.ts`、`library-rejection-rules.ts`）：管理员直写删除游戏 ID / 别名 / 选手及审核批准 `deleteRequests` 自动写入 30 天 `client_delete=1` 清理规则（合并/拆分迁移不误写）；`createRejectionRule` 新增 `skipRevisionBump` 消除同事务批量建规则导致的版本跳号；已部署至 `47.109.149.111`（备份 `/var/backups/dnf-cloud-match/upgrade-20261219T134757Z-mWgUDD`，`18880/18881` 健康检查通过），并将线上 `v207` 回滚至 `v206` 且为 11 个复活旧 ID 补齐 `client_delete=1` 清理规则（线上 `v219`，生效规则 38 条）。
+  - **客户端**（`DNFGameCaptureDlg.{h,cpp}`、`web前端/{index.html, main.js, style.css}`）：切断一次同步/实时同步/启动自动同步/应用保存对选手库的旧阵容回灌；`OnBnClickedQuickAdd` 仅写入本次显式新增 ID；新增 `PruneActiveRosterAfterCloudLibraryPull` 在云端拉取后（非实时跟随状态下）同步清理 `m_players` 与 `players_config.txt` 中已被云端删除的旧 ID；「选手身份与游戏ID」弹窗「关联名称」改为紧凑横排折行拆分胶囊布局（`WEB_LAYOUT_VERSION = 20261219-6.1.4-1`）。
+  - **验证**：6 项服务端单测 + 7 场景真实 C++ `PlayerLibraryDatabase` × 真实本地 `cloud-match-server` HTTP 全链路回归（覆盖管理员 A/B、普通主播 C、审核投稿 D、回滚撤销、实时跟随保护）+ 本机真实 `player_library.db` & `players_config.txt` 隔离副本直拉线上 `v219` 清理实测（大锤 `34→24`、冲哥 `12→11`、场上老王 `32→22`）全部通过；版本号升至 `6.1.4`（`6.1.4.0`），已生成并校验 `x64\Release\update_v614.zip`。
 
 - **客户端右侧主播栏思维导图重构 + 局域网双机云端广播 + 动态扩宽（2026-12-18）**：
   - **服务端**（`cloud-match-server/src/unified.ts`、`socket.ts`）：新增向下兼容的无 ACK 事件 `client:lan_peer`（60 次/分窗口限流 + 变化去重），在 `buildUnifiedDirectory` 为在线主播附带 `lanPeer`（若对端同在线则自动补齐实时主播名与版本号，断线自动清空）。

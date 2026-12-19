@@ -13985,7 +13985,7 @@ void CDNFGameCaptureDlg::OnBnClickedApply() {
     // ==========================================
     // 1. 纯粹的数据落地：保存所有战绩和配置
     // ==========================================
-    SaveAliasDB();      // 保存游戏ID自动补全库
+    SaveAliasDB(false); // 保存本地选手库（不再把场上旧阵容回灌进选手库）
     SaveConfigToFile(); // 保存战局人员信息
     WriteScoreToFile(); // 刷新输出给 OBS 用的直播 TXT 文本
 
@@ -17464,6 +17464,109 @@ bool CDNFGameCaptureDlg::ApplyPlayerLibraryDelta(dnf::player_library::SnapshotPt
     return changed;
 }
 
+bool CDNFGameCaptureDlg::PruneActiveRosterAfterCloudLibraryPull(
+    const dnf::player_library::SnapshotPtr& after, const json& pullRoot)
+{
+    if (!after || !after->persisted || m_cloudRealtimeFollowing) return false;
+    const json* body = &pullRoot;
+    if (body->is_object() && body->contains("data") && (*body)["data"].is_object()) {
+        body = &(*body)["data"];
+    }
+    if (!body->is_object() || !body->value("authoritativeCloud", false)) return false;
+
+    using namespace dnf::player_library;
+    std::map<std::string, std::string> redirects;
+    if (body->contains("entityRedirects") && (*body)["entityRedirects"].is_array()) {
+        for (const auto& mapping : (*body)["entityRedirects"]) {
+            if (!mapping.is_object()) continue;
+            const auto from = mapping.value("fromEntityId", std::string());
+            const auto to = mapping.value("toEntityId", std::string());
+            if (!from.empty() && !to.empty() && from != to) redirects[from] = to;
+        }
+    }
+    const auto resolveCloud = [&](std::string id) {
+        std::set<std::string> seen;
+        while (redirects.count(id) && seen.insert(id).second) id = redirects.at(id);
+        return id;
+    };
+
+    struct DeletedGameRule {
+        std::optional<std::string> cloudId;
+        std::wstring targetNameKey;
+        std::wstring valueKey;
+    };
+    std::vector<DeletedGameRule> deletedGameRules;
+    if (body->contains("deletedAdditions") && (*body)["deletedAdditions"].is_array()) {
+        for (const auto& item : (*body)["deletedAdditions"]) {
+            if (!item.is_object() || item.value("kind", std::string()) != "game_id") continue;
+            const auto targetName = Trim(FromUtf8(item.value("targetName", std::string())));
+            const auto val = Trim(FromUtf8(item.value("value", std::string())));
+            if (targetName.empty() || val.empty()) continue;
+            DeletedGameRule rule;
+            if (item.contains("entityId") && item["entityId"].is_string()) {
+                const auto cid = item["entityId"].get<std::string>();
+                if (!cid.empty()) rule.cloudId = resolveCloud(cid);
+            }
+            rule.targetNameKey = CanonicalKey(targetName, IdentifierKind::Game);
+            rule.valueKey = CanonicalKey(val, IdentifierKind::Game);
+            deletedGameRules.push_back(std::move(rule));
+        }
+    }
+
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(m_dataMutex);
+        for (auto& player : m_players) {
+            if (player.name.IsEmpty() || player.aliases.empty()) continue;
+            const std::wstring nameStr(player.name.GetString());
+            const auto* entity = after->FindName(nameStr);
+            const auto legacyIt = after->legacy.find(nameStr);
+            std::set<std::wstring> validKeys;
+            if (legacyIt != after->legacy.end()) {
+                for (const auto& id : legacyIt->second) {
+                    validKeys.insert(CanonicalKey(id, IdentifierKind::Game));
+                }
+            }
+            std::set<std::wstring> playerNameKeys;
+            playerNameKeys.insert(CanonicalKey(nameStr, IdentifierKind::Game));
+            if (entity) {
+                for (const auto& n : entity->names) {
+                    playerNameKeys.insert(CanonicalKey(n, IdentifierKind::Game));
+                }
+            }
+            const std::optional<std::string> entityCloud = (entity && entity->cloudId)
+                ? std::optional<std::string>(resolveCloud(*entity->cloudId))
+                : std::nullopt;
+            std::set<std::wstring> deletedForPlayer;
+            for (const auto& rule : deletedGameRules) {
+                const bool matched = (rule.cloudId && entityCloud && *rule.cloudId == *entityCloud)
+                    || playerNameKeys.count(rule.targetNameKey) != 0;
+                if (matched) deletedForPlayer.insert(rule.valueKey);
+            }
+            const bool isCloudEntityWithIds = entity && entity->cloudId.has_value() && !validKeys.empty();
+            for (auto it = player.aliases.begin(); it != player.aliases.end();) {
+                const auto key = CanonicalKey(it->name.GetString(), IdentifierKind::Game);
+                if (!validKeys.count(key) && (deletedForPlayer.count(key) != 0 || isCloudEntityWithIds)) {
+                    it = player.aliases.erase(it);
+                    changed = true;
+                }
+                else {
+                    ++it;
+                }
+            }
+        }
+    }
+    if (changed) {
+        if (!SaveConfigToFile()) {
+            AppLog(L"[选手库] 已清理场上过期游戏ID，但对局配置保存失败。", RGB(255, 120, 80));
+        }
+        SyncDataToTree();
+        WriteScoreToFile();
+        RefreshDisplay();
+    }
+    return changed;
+}
+
 bool CDNFGameCaptureDlg::RejectPlayerLibraryEditWhileBusy()
 {
     if (!m_playerLibraryStore || (!IsPlayerLibraryBusy() && !m_playerLibraryExitPending)) return false;
@@ -17774,7 +17877,10 @@ void CDNFGameCaptureDlg::QueuePlayerLibraryImport(const std::string& payload,
     // Only public-library pulls opt into partial ownership handling, never match imports.
     root["skipOwnershipConflicts"] = true;
     const auto request = m_playerLibraryStore->ImportV2(root);
-    m_playerLibraryRequests[request] = [this, completed = std::move(completed)](const auto& result) {
+    m_playerLibraryRequests[request] = [this, pullRoot = root, completed = std::move(completed)](const auto& result) {
+        if (result.ok && result.snapshot) {
+            PruneActiveRosterAfterCloudLibraryPull(result.snapshot, pullRoot);
+        }
         if (result.ok && !result.importReport.skipped.empty()) {
             AppLog(L"[共享库] " + DnfPlayerLibraryImportSummary(result), RGB(255, 190, 80));
             std::size_t count = 0;
@@ -18600,7 +18706,7 @@ void CDNFGameCaptureDlg::StartAliasDbAutoSyncAttempt()
     // slow cloud request into a use-after-free.
     int mainCount = 0;
     int pairCount = 0;
-    if (!SaveAliasDB()) {
+    if (!SaveAliasDB(false)) {
         m_aliasAutoSyncAttemptedThisRun = true;
         m_aliasAutoSyncLastPushStatus = L"failed";
         m_aliasAutoSyncLastPushMessage = L"本地游戏ID库保存失败，自动同步已跳过";
@@ -19375,6 +19481,7 @@ void CDNFGameCaptureDlg::OnBnClickedQuickAdd()
     int addAliasCount = 0;
     CString strTeamFullAlert = L"";
     CString strDupAliasAlert = L"";
+    std::vector<std::pair<CString, std::vector<CString>>> quickAddedEntries;
 
     int curPos = 0;
     CString line = text.Tokenize(L"\r\n ", curPos);
@@ -19459,13 +19566,18 @@ void CDNFGameCaptureDlg::OnBnClickedQuickAdd()
                     continue;
                 }
 
+                std::vector<CString> addedForThisPlayer;
                 for (const auto& aN : parsedAliases) {
                     DnfAliasMergeResult mergeResult = DnfMergeAliasIntoAliasDataList(m_players[targetIdx].aliases, aN);
                     if (mergeResult != DnfAliasMergeNone) {
                         addAliasCount++;
+                        addedForThisPlayer.push_back(aN);
                         CString logPrefix = mergeResult == DnfAliasMergeUpgraded ? L" ├ 🧩补全游戏ID: [" : L" ├ ➕追加游戏ID: [";
                         AppLog(logPrefix + aN + L"]", RGB(100, 255, 100));
                     }
+                }
+                if (!addedForThisPlayer.empty()) {
+                    quickAddedEntries.emplace_back(mainName, std::move(addedForThisPlayer));
                 }
             }
         }
@@ -19483,7 +19595,17 @@ void CDNFGameCaptureDlg::OnBnClickedQuickAdd()
 
     if (addMainCount > 0 || addAliasCount > 0) {
         MarkMatchMutation(L"添加选手或游戏ID", L"本机");
-        SaveAliasDB();
+        // 仅把本次手动输入的选手与新游戏ID写入本地选手库，不把场上其他旧阵容ID回灌进库。
+        for (const auto& [entryName, entryAliases] : quickAddedEntries) {
+            if (entryName.IsEmpty() || entryAliases.empty()) continue;
+            const auto existing = m_aliasDB.find(entryName);
+            auto ids = existing == m_aliasDB.end() ? std::vector<CString>() : DnfParseAliasListString(existing->second);
+            for (const auto& aliasName : entryAliases) {
+                DnfMergeAliasIntoList(ids, aliasName);
+            }
+            if (!ids.empty()) m_aliasDB[entryName] = DnfFormatAliasListString(ids);
+        }
+        SaveAliasDB(false);
         SyncDataToTree();
         RefreshDisplay();
         BroadcastStateToWeb();
@@ -19598,7 +19720,7 @@ LRESULT CDNFGameCaptureDlg::OnWebCmdReceived(WPARAM wParam, LPARAM lParam)
                     const bool recentEventsMerged = MergeCloudRecentEvents(
                         m_cloudPreviewSnapshot.value("recentEvents", json::array()),
                         targetNameUtf8);
-                    QueueSyncedPlayerLibrary(snapshot, targetDeviceId, revision, true, appliedEpoch);
+                    // 比分同步仅同步场上阵容与战绩，不再把其他主播场上旧ID回灌进本机选手库。
                     m_cloudSyncRecordRequestId = "sync-record-" +
                         std::to_string(++m_cloudMatchSyncRequestSequence);
                     m_cloudMatchClient.RecordCloudSync(m_cloudSyncRecordRequestId,
@@ -23737,7 +23859,7 @@ void CDNFGameCaptureDlg::HandleUnifiedCloudSnapshot(const json& event, bool real
     const bool recentEventsMerged = MergeCloudRecentEvents(
         teamSnapshot.value("recentEvents", json::array()),
         event.value("broadcasterName", std::string()));
-    QueueSyncedPlayerLibrary(teamSnapshot, sourceDeviceId, revision, false, appliedEpoch);
+    // 实时同步仅同步场上比分与阵容显示，不向本机选手库回灌远端旧ID。
     QueueCloudMatchSyncedUpload(sourceDeviceId, revision, &appliedEpoch);
     m_cloudMatchLastError.Empty();
     CString appliedLog;
