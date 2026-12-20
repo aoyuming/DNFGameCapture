@@ -42,6 +42,7 @@ import {
   heartbeatRealtimeSync,
   stopRealtimeSync,
   stopRealtimeSyncForTarget,
+  transferRealtimeSyncTarget,
   pruneStaleRealtimeSync,
 } from './sync-relations.js';
 import {
@@ -78,6 +79,7 @@ const UNIFIED_POOL_NAMESPACE = 'broadcasters:all';
 const MAX_CLIENT_INFO_EVENTS_PER_CONNECTION = 5;
 const MAX_LAN_PEER_EVENTS_PER_WINDOW = 60;
 const LAN_PEER_WINDOW_MS = 60_000;
+const RECENT_LAN_PEER_TTL_MS = 120_000;
 const clientInfoSchema = z.object({
   clientVersion: z.string().trim().regex(CLIENT_VERSION_PATTERN),
 }).passthrough();
@@ -444,6 +446,10 @@ export function registerCloudMatchSocketHandlers(
     comparisonService = { compareRoomSnapshots },
   } = context;
   const activeSockets = new Map<string, Socket>();
+  const recentLanPeers = new Map<
+    string,
+    { peerDeviceId: string | null; peerName: string; updatedAtMs: number }
+  >();
   const deviceQueues = new Map<string, Promise<void>>();
   const temporaryCleanupTimers = new Map<
     string,
@@ -515,6 +521,12 @@ export function registerCloudMatchSocketHandlers(
         });
       }
       if (removedBroadcasters > 0) emitUnifiedChanged('retention_cleanup');
+      const nowMs = Date.now();
+      for (const [key, rec] of recentLanPeers) {
+        if (nowMs - rec.updatedAtMs > RECENT_LAN_PEER_TTL_MS) {
+          recentLanPeers.delete(key);
+        }
+      }
     } catch {
       // Cleanup retries on the next interval; the active session remains usable.
     }
@@ -933,10 +945,42 @@ export function registerCloudMatchSocketHandlers(
             peerVersion,
           }
         : null;
-      const prevKey = JSON.stringify(data.lanPeer ?? null);
+      const prevPeer = data.lanPeer ?? null;
+      const prevKey = JSON.stringify(prevPeer);
       const nextKey = JSON.stringify(nextPeer);
       if (prevKey === nextKey) return;
       data.lanPeer = nextPeer;
+      if (nextPeer) {
+        recentLanPeers.set(deviceId, {
+          peerDeviceId: nextPeer.peerDeviceId ?? null,
+          peerName: nextPeer.peerName,
+          updatedAtMs: nowMs,
+        });
+        if (nextPeer.peerDeviceId) {
+          const selfEntry = listUnifiedBroadcasters(db, new Set(activeSockets.keys()), now())
+            .find((item) => item.deviceId === deviceId);
+          recentLanPeers.set(nextPeer.peerDeviceId, {
+            peerDeviceId: deviceId,
+            peerName: selfEntry?.broadcasterName ?? '',
+            updatedAtMs: nowMs,
+          });
+        }
+      } else if (prevPeer?.connected) {
+        // 局域网断开常比云端断线早几十毫秒：保留短时记忆，确保对端随后退出时能无缝转移实时跟随者。
+        recentLanPeers.set(deviceId, {
+          peerDeviceId: prevPeer.peerDeviceId ?? null,
+          peerName: prevPeer.peerName,
+          updatedAtMs: nowMs,
+        });
+        if (prevPeer.peerDeviceId) {
+          const existingRev = recentLanPeers.get(prevPeer.peerDeviceId);
+          recentLanPeers.set(prevPeer.peerDeviceId, {
+            peerDeviceId: deviceId,
+            peerName: existingRev?.peerName ?? '',
+            updatedAtMs: nowMs,
+          });
+        }
+      }
       if (activeSockets.get(deviceId) === socket) {
         emitUnifiedChanged('lan_peer');
       }
@@ -1810,7 +1854,91 @@ export function registerCloudMatchSocketHandlers(
       true,
     );
 
+    const findOnlineFailoverLanPeer = (
+      departingDeviceId: string,
+      departingLanPeer: LanPeerInfo | null,
+    ): { deviceId: string; broadcasterName: string } | null => {
+      const onlineIds = new Set(activeSockets.keys());
+      if (onlineIds.size === 0) return null;
+      const entries = listUnifiedBroadcasters(db, onlineIds, now());
+      const onlineById = new Map(
+        entries.filter((item) => item.online && item.deviceId !== departingDeviceId)
+          .map((item) => [item.deviceId, item]),
+      );
+      if (onlineById.size === 0) return null;
+
+      const tryCandidateId = (candidateId: string | null | undefined) => {
+        if (!candidateId || candidateId === departingDeviceId) return null;
+        const found = onlineById.get(candidateId);
+        return found ? { deviceId: found.deviceId, broadcasterName: found.broadcasterName } : null;
+      };
+
+      // 1. 优先使用断开方当前上报的局域网对端 deviceId
+      const direct = tryCandidateId(departingLanPeer?.connected ? departingLanPeer.peerDeviceId : null);
+      if (direct) return direct;
+
+      // 2. 反向查找：当前在线设备中，谁正在把断开方记作局域网对端
+      for (const [otherId, otherSocket] of activeSockets) {
+        if (otherId === departingDeviceId || !otherSocket.connected) continue;
+        const otherLan = (otherSocket.data as AuthenticatedSocketData).lanPeer;
+        if (otherLan?.connected && otherLan.peerDeviceId === departingDeviceId) {
+          const rev = tryCandidateId(otherId);
+          if (rev) return rev;
+        }
+      }
+
+      // 3. 竞态兜底：局域网先断了几十毫秒~2分钟内的近期双机配对记忆
+      const nowMs = Date.now();
+      const recent = recentLanPeers.get(departingDeviceId);
+      if (recent && nowMs - recent.updatedAtMs <= RECENT_LAN_PEER_TTL_MS) {
+        const fromRecent = tryCandidateId(recent.peerDeviceId);
+        if (fromRecent) return fromRecent;
+      }
+      for (const [otherId, rec] of recentLanPeers) {
+        if (otherId === departingDeviceId) continue;
+        if (nowMs - rec.updatedAtMs <= RECENT_LAN_PEER_TTL_MS && rec.peerDeviceId === departingDeviceId) {
+          const fromRecentRev = tryCandidateId(otherId);
+          if (fromRecentRev) return fromRecentRev;
+        }
+      }
+
+      // 4. 旧版本对端未上报 peerDeviceId 时，按唯一在线主播名兜底
+      const candidateName = (
+        (departingLanPeer?.connected ? departingLanPeer.peerName : '') ||
+        (recent && nowMs - recent.updatedAtMs <= RECENT_LAN_PEER_TTL_MS ? recent.peerName : '')
+      ).trim();
+      if (candidateName) {
+        const nameMatches = [...onlineById.values()].filter(
+          (item) => item.broadcasterName.trim() === candidateName,
+        );
+        if (nameMatches.length === 1) {
+          return {
+            deviceId: nameMatches[0].deviceId,
+            broadcasterName: nameMatches[0].broadcasterName,
+          };
+        }
+      }
+      return null;
+    };
+
     socket.on('disconnect', () => {
+      const departingLanPeer = (socket.data as AuthenticatedSocketData).lanPeer ?? null;
+      if (departingLanPeer?.connected) {
+        const nowMs = Date.now();
+        recentLanPeers.set(deviceId, {
+          peerDeviceId: departingLanPeer.peerDeviceId ?? null,
+          peerName: departingLanPeer.peerName,
+          updatedAtMs: nowMs,
+        });
+        if (departingLanPeer.peerDeviceId) {
+          const existingRev = recentLanPeers.get(departingLanPeer.peerDeviceId);
+          recentLanPeers.set(departingLanPeer.peerDeviceId, {
+            peerDeviceId: deviceId,
+            peerName: existingRev?.peerName ?? '',
+            updatedAtMs: nowMs,
+          });
+        }
+      }
       delete (socket.data as AuthenticatedSocketData).licenseSession;
       comparisonSession = null;
       const wasActive = activeSockets.get(deviceId) === socket;
@@ -1827,11 +1955,69 @@ export function registerCloudMatchSocketHandlers(
               scheduleRoomPresence(membership.room.id, deviceId, false);
               if (membership.room.id === ALL_BROADCASTERS_ROOM_ID) {
                 const removedViewer = stopRealtimeSync(db, deviceId);
-                const removedTarget = stopRealtimeSyncForTarget(db, deviceId);
-                if (removedViewer || removedTarget) {
+                const failoverPeer = findOnlineFailoverLanPeer(deviceId, departingLanPeer);
+                let relationsChanged = removedViewer;
+                let transferredViewers: ReturnType<typeof transferRealtimeSyncTarget>['transferred'] = [];
+
+                if (failoverPeer) {
+                  const handover = transferRealtimeSyncTarget(
+                    db,
+                    deviceId,
+                    failoverPeer.deviceId,
+                    failoverPeer.broadcasterName,
+                    now(),
+                  );
+                  transferredViewers = handover.transferred;
+                  if (handover.transferred.length > 0 || handover.stopped.length > 0) {
+                    relationsChanged = true;
+                  }
+                } else {
+                  const removedTarget = stopRealtimeSyncForTarget(db, deviceId);
+                  if (removedTarget > 0) relationsChanged = true;
+                }
+
+                if (relationsChanged) {
                   io.emit('sync:relations_changed', {
                     relations: listAllRealtimeSync(db, now()),
                   });
+                }
+
+                if (failoverPeer && transferredViewers.length > 0) {
+                  const [peerSnapshot, departingSnapshot] = await Promise.all([
+                    snapshotService.getSnapshot(db, failoverPeer.deviceId),
+                    snapshotService.getSnapshot(db, deviceId),
+                  ]);
+                  const peerSnapshotIsFresh = Boolean(
+                    peerSnapshot &&
+                      (!departingSnapshot || peerSnapshot.receivedAt >= departingSnapshot.receivedAt),
+                  );
+                  for (const rel of transferredViewers) {
+                    const viewer = activeSockets.get(rel.viewerDeviceId);
+                    if (peerSnapshotIsFresh && peerSnapshot && viewer?.connected) {
+                      viewer.emit('sync:realtime_snapshot', {
+                        sourceDeviceId: failoverPeer.deviceId,
+                        sourceName: failoverPeer.broadcasterName,
+                        snapshotRevision: peerSnapshot.snapshot.clientRevision,
+                        snapshot: peerSnapshot.snapshot,
+                      });
+                    }
+                    if (peerSnapshot) {
+                      try {
+                        recordSuccessfulSync(db, {
+                          sourceDeviceId: failoverPeer.deviceId,
+                          sourceName: failoverPeer.broadcasterName,
+                          targetDeviceId: rel.viewerDeviceId,
+                          targetName: rel.viewerName,
+                          syncType: 'realtime',
+                          snapshotRevision: peerSnapshot.snapshot.clientRevision,
+                          merged: true,
+                          createdAt: now(),
+                        });
+                      } catch {
+                        // 同步记录仅用于后台展示，不能影响已经完成的平滑转移。
+                      }
+                    }
+                  }
                 }
                 emitUnifiedChanged('disconnected');
               }

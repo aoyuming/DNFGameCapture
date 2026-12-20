@@ -2,7 +2,7 @@
 
 > 本文档随每次重要 Git 提交同步更新，专门记录代码里看不出来或极易踩坑的环境约定、架构约束与近期改动，方便下一位 AI 快速接手，不走回头路。
 >
-> **最后更新**：2026-12-20（当前客户端版本：v6.1.4 / 分支 `codex/editable-seat-label-txt-prefix`）
+> **最后更新**：2026-12-21（当前客户端版本：v6.1.4 / 分支 `codex/editable-seat-label-txt-prefix`）
 
 ---
 
@@ -130,6 +130,11 @@
 ---
 
 ## 4. 近期提交核心变更与验证摘要
+
+- **双机协同断线自动转移云端实时跟随者（2026-12-21，纯服务端零升级生效）**：
+  - **场景**：采集端与操作端处于局域网双机协同（`client:lan_peer`），第三方主播（如马区）实时同步其中一台时，若该台退出而双机对端仍在线，服务端自动把其所有实时跟随者平滑转移至在线对端（双向对称，两台皆退才断开）。
+  - **服务端**（`cloud-match-server/src/sync-relations.ts`、`socket.ts`）：新增原子事务 `transferRealtimeSyncTarget`（含 32 跳多跳防环路检查与心跳刷新）；`socket.ts` 维护 2 分钟 TTL 的 `recentLanPeers` 双机短期记忆（解决局域网 TCP 比云端 WebSocket 早断几十毫秒的竞态）并按 4 级优先级查找在线对端（本端实时 `lanPeer` → 反向在线对端 `lanPeer` → 2 分钟 `recentLanPeers` → 唯一在线主播名兜底）；转移后先广播 `sync:relations_changed`（现有客户端 `DNFGameCaptureDlg.cpp` 会自动更新 `m_cloudRealtimeTargetDeviceId`，无需客户端升级），并仅在对端快照 `receivedAt >= 退出方快照 receivedAt` 时才立即补推 `sync:realtime_snapshot`（防止旧快照回退覆盖跟随者当前比分），同步写入 24 小时同步记录。
+  - **验证与部署**：`npm run build` + 4 套后台 JS 语法校验 + 5 组真实 Socket.IO 多端集成测试（采集端退出转操作端、局域网先断竞态兜底、防旧快照回退、操作端退出反向转移与双退断开、防环路保护）全部通过；已部署至 `47.109.149.111`（备份 `/var/backups/dnf-cloud-match/upgrade-20261220T171014Z-UrEIhW`，`18880/18881` 健康检查 `{"ok":true}`，`socket.js` / `sync-relations.js` SHA256 与本地一致）。
 
 - **五大管理后台「温润暖纸（Warm Editorial）」视觉重设计（2026-12-20，仅 UI 共享样式）**：
   - 参照 `design/dnf_admin_redesign.html` 的 `warm-editorial` 设计系统重写 `cloud-match-server/src/admin-d2-theme.ts`：浅暖纸侧栏 `#faf8f4` + 暖米纸画布 `#f5f3ee` + 琥珀金棕主色调 `#b45309` + 沉稳炭黑主内容 `#1c1917` + 唯一暖杏选中高亮与 3px 琥珀左竖条；未改动任何内嵌业务 JS 与元素 ID。

@@ -285,6 +285,96 @@ export function stopRealtimeSyncForTarget(
     .run(targetDeviceId).changes;
 }
 
+export interface TransferRealtimeSyncResult {
+  transferred: RealtimeSyncRecord[];
+  stopped: RealtimeSyncRecord[];
+}
+
+function wouldCreateRealtimeSyncCycle(
+  db: Database.Database,
+  viewerDeviceId: string,
+  candidateTargetDeviceId: string,
+): boolean {
+  if (viewerDeviceId === candidateTargetDeviceId) return true;
+  const visited = new Set<string>([viewerDeviceId]);
+  let cursor: string | null = candidateTargetDeviceId;
+  let hops = 0;
+  while (cursor && hops < 32) {
+    if (visited.has(cursor)) return true;
+    visited.add(cursor);
+    const row = db
+      .prepare('SELECT target_device_id FROM realtime_sync WHERE viewer_device_id = ? LIMIT 1')
+      .get(cursor) as { target_device_id: string } | undefined;
+    cursor = row?.target_device_id ?? null;
+    hops += 1;
+  }
+  return false;
+}
+
+export function transferRealtimeSyncTarget(
+  db: Database.Database,
+  fromTargetDeviceId: string,
+  toTargetDeviceId: string,
+  toTargetName: string,
+  nowSec: number,
+): TransferRealtimeSyncResult {
+  const transaction = db.transaction((): TransferRealtimeSyncResult => {
+    pruneStaleRealtimeSync(db, nowSec);
+    const rows = db
+      .prepare(
+        `SELECT viewer_device_id, viewer_name, target_device_id, target_name,
+                started_at, last_heartbeat_at
+         FROM realtime_sync
+         WHERE target_device_id = ?
+         ORDER BY started_at ASC, viewer_device_id ASC`,
+      )
+      .all(fromTargetDeviceId) as Array<{
+        viewer_device_id: string;
+        viewer_name: string;
+        target_device_id: string;
+        target_name: string;
+        started_at: number;
+        last_heartbeat_at: number;
+      }>;
+
+    const transferred: RealtimeSyncRecord[] = [];
+    const stopped: RealtimeSyncRecord[] = [];
+    for (const row of rows) {
+      const record: RealtimeSyncRecord = {
+        viewerDeviceId: row.viewer_device_id,
+        viewerName: row.viewer_name,
+        targetDeviceId: row.target_device_id,
+        targetName: row.target_name,
+        startedAt: row.started_at,
+        lastHeartbeatAt: row.last_heartbeat_at,
+      };
+      if (
+        fromTargetDeviceId === toTargetDeviceId ||
+        wouldCreateRealtimeSyncCycle(db, row.viewer_device_id, toTargetDeviceId)
+      ) {
+        db.prepare('DELETE FROM realtime_sync WHERE viewer_device_id = ?').run(
+          row.viewer_device_id,
+        );
+        stopped.push(record);
+        continue;
+      }
+      db.prepare(
+        `UPDATE realtime_sync
+         SET target_device_id = ?, target_name = ?, last_heartbeat_at = ?
+         WHERE viewer_device_id = ?`,
+      ).run(toTargetDeviceId, toTargetName, nowSec, row.viewer_device_id);
+      transferred.push({
+        ...record,
+        targetDeviceId: toTargetDeviceId,
+        targetName: toTargetName,
+        lastHeartbeatAt: nowSec,
+      });
+    }
+    return { transferred, stopped };
+  });
+  return transaction();
+}
+
 export function pruneStaleRealtimeSync(
   db: Database.Database,
   nowSec: number,
